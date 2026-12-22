@@ -1,0 +1,5 @@
+/target
+/screenshots
+/.claude/test-reports
+# The Electron original, its own repository.
+/codepal

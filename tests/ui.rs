@@ -1,0 +1,178 @@
+//! The window, driven headless: real input, the real session, a scripted gateway.
+
+mod common;
+
+use std::time::{Duration, Instant};
+
+use codepal::ui::{self, App, view};
+use common::*;
+use rune::{Env, Key, KeyEvent, Runtime};
+use serde_json::json;
+
+struct Window {
+    rt: Runtime<App>,
+    dir: tempfile::TempDir,
+    gateway: MockGateway,
+}
+
+fn window(answers: Vec<Answer>) -> Window {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("note.txt"), "one\ntwo\n").unwrap();
+    let gateway = MockGateway::new(answers);
+    let mut app = App::new(dir.path().join(".data"), Some(dir.path().to_owned()), false);
+    app.gateway = gateway.base.clone();
+    app.portal = "http://127.0.0.1:9".into(); // nothing listens: no balance, no real network
+    app.set_key(Some("sk-test".into()));
+    let mut rt = Runtime::new(app, view::view, (1280.0, 800.0), Env::new(false, 1.0));
+    rt.frame(0.016);
+    Window { rt, dir, gateway }
+}
+
+impl Window {
+    fn wait(&mut self, what: &str, f: impl Fn(&App) -> bool) {
+        let until = Instant::now() + Duration::from_secs(15);
+        loop {
+            self.rt.update(|s, tx| {
+                ui::poll(s, 0.0, tx);
+            });
+            self.rt.frame(0.016);
+            if f(&self.rt.state) {
+                return;
+            }
+            assert!(Instant::now() < until, "timed out waiting for {what}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn send(&mut self, text: &str) {
+        self.rt.click("composer");
+        self.rt.frame(0.016);
+        self.rt.paste(text);
+        self.rt.frame(0.016);
+        self.rt.key(KeyEvent::from(Key::Enter));
+        self.rt.frame(0.016);
+        assert!(self.rt.state.chat.busy, "Enter sends the message");
+    }
+
+    fn press(&mut self, label: &str) {
+        self.rt.click_by_role("button", label);
+        self.rt.frame(0.016);
+    }
+
+    fn shows(&self, label: &str) -> bool {
+        self.rt.find_by_role("button", label).is_ok()
+    }
+
+    fn file(&self, name: &str) -> Option<String> {
+        std::fs::read_to_string(self.dir.path().join(name)).ok()
+    }
+}
+
+fn edit() -> Answer {
+    calls(&[("edit", json!({"path": "note.txt", "edits": [{"oldText": "two", "newText": "2"}]}))])
+}
+
+#[test]
+fn an_edit_waits_for_yes_then_updates_the_open_file() {
+    let mut w = window(vec![edit(), text("done")]);
+    let note = std::fs::canonicalize(w.dir.path().join("note.txt")).unwrap();
+    w.rt.update(|s, tx| s.open_file(&note, None, tx));
+    w.rt.frame(0.016);
+    w.send("Change it.");
+    w.wait("the approval card", |s| s.chat.entries.iter().any(|e| matches!(e.block, ui::chat::Block::Approval(_))));
+    assert_eq!(w.file("note.txt").unwrap(), "one\ntwo\n", "nothing is written before the answer");
+
+    w.press("Review diff");
+    assert_eq!(w.rt.state.editor.active().unwrap().title, "note.txt (proposed)");
+    w.press("Yes");
+    w.wait("the end", |s| !s.chat.busy);
+    assert_eq!(w.file("note.txt").unwrap(), "one\n2\n");
+    assert_eq!(w.rt.state.editor.text_of(&note), Some("one\n2\n"));
+    assert!(w.rt.state.explorer.changed.contains(&note));
+    // The open file went along with the message.
+    assert!(w.gateway.bodies()[0].to_string().contains("Open file: note.txt"));
+}
+
+#[test]
+fn no_denies_and_always_stops_asking() {
+    let mut w = window(vec![
+        edit(),
+        text("ok"),
+        edit(),
+        text("ok"),
+        calls(&[("edit", json!({"path": "note.txt", "edits": [{"oldText": "one", "newText": "1"}]}))]),
+        text("ok"),
+    ]);
+    let card = |s: &App| s.chat.busy && matches!(s.chat.entries.last().map(|e| &e.block), Some(ui::chat::Block::Approval(_)));
+    w.send("First.");
+    w.wait("a card", card);
+    w.press("No");
+    w.wait("the end", |s| !s.chat.busy);
+    assert_eq!(w.file("note.txt").unwrap(), "one\ntwo\n");
+
+    w.send("Second.");
+    w.wait("a card", card);
+    w.press("Yes, don’t ask again for edit");
+    w.wait("the end", |s| !s.chat.busy);
+    assert_eq!(w.file("note.txt").unwrap(), "one\n2\n");
+
+    w.send("Third.");
+    w.wait("the end", |s| !s.chat.busy);
+    assert_eq!(w.file("note.txt").unwrap(), "1\n2\n", "no third question");
+}
+
+#[test]
+fn a_new_conversation_cancels_the_waiting_question() {
+    let mut w = window(vec![edit(), text("ok")]);
+    w.send("Change it.");
+    w.wait("a card", |s| s.chat.entries.len() > 1);
+    w.press("New conversation");
+    std::thread::sleep(Duration::from_millis(300));
+    w.wait("an empty chat", |s| s.chat.entries.is_empty() && !s.chat.busy);
+    assert_eq!(w.file("note.txt").unwrap(), "one\ntwo\n");
+}
+
+#[test]
+fn a_rejected_key_shows_the_banner() {
+    let mut w = window(vec![Answer::Status(401, "Authentication Error, invalid key")]);
+    w.send("Hello.");
+    w.wait("the error", |s| s.connect.rejected && !s.chat.busy);
+    w.rt.click("banner");
+    w.rt.frame(0.016);
+    assert!(w.rt.state.connect.open);
+    assert!(w.shows("Reconnect with cloudcode.one"));
+}
+
+#[test]
+fn typing_edits_the_file_and_ctrl_s_saves_it() {
+    let mut w = window(vec![]);
+    let note = std::fs::canonicalize(w.dir.path().join("note.txt")).unwrap();
+    w.rt.update(|s, tx| s.open_file(&note, Some(2), tx));
+    for _ in 0..3 {
+        w.rt.frame(0.016);
+    }
+    w.rt.paste("zero ");
+    w.rt.frame(0.016);
+    assert!(w.rt.state.editor.any_dirty());
+    assert_eq!(w.file("note.txt").unwrap(), "one\ntwo\n");
+    let ctrl = |c| KeyEvent::from(Key::Command(c));
+    w.rt.update(|s, tx| assert!(ui::on_key(s, &ctrl('w'), tx)));
+    w.rt.frame(0.016);
+    assert!(w.rt.state.confirm.is_some(), "closing asks first");
+    w.press("Cancel");
+    w.rt.update(|s, tx| assert!(ui::on_key(s, &ctrl('s'), tx)));
+    assert_eq!(w.file("note.txt").unwrap(), "one\nzero two\n");
+    assert!(!w.rt.state.editor.any_dirty());
+}
+
+#[test]
+fn codepals_own_files_are_never_context() {
+    // The data folder is inside the open folder here, as it is when that is the home folder.
+    let mut w = window(vec![]);
+    let file = w.rt.state.mcp_file();
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(&file, "{}").unwrap();
+    let file = std::fs::canonicalize(file).unwrap();
+    w.rt.update(|s, tx| s.open_file(&file, None, tx));
+    assert!(w.rt.state.editor.active().is_some() && w.rt.state.context().is_none());
+}
