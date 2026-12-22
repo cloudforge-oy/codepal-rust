@@ -315,7 +315,7 @@ impl App {
             Ok(Some(dir)) if s.editor.any_dirty() => s.confirm = Some(Confirm::OpenFolder(dir)),
             Ok(Some(dir)) => s.open_folder(dir, tx),
             Ok(None) => {}
-            Err(e) => s.chat.error(format!("The folder dialog did not open: {e:?}")),
+            Err(e) => s.chat.error(format!("The folder dialog did not open: {e}")),
         });
     }
 

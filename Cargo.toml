@@ -11,7 +11,7 @@ publish = false
 
 [dependencies]
 # Pre-release: pin one rev for every Rune crate and bump them together.
-rune = { git = "https://github.com/anomalyco/rune", rev = "d7b709951c2d1fba230ba063fa731eec51fa3edf", features = ["tooling", "woff2"] }
+rune = { git = "https://github.com/anomalyco/rune", rev = "d7b709951c2d1fba230ba063fa731eec51fa3edf", features = ["tooling", "woff2", "native-file-dialog"] }
 rune-kit = { git = "https://github.com/anomalyco/rune", rev = "d7b709951c2d1fba230ba063fa731eec51fa3edf", default-features = false, features = ["syntax", "markdown", "code-editor", "shell-layout"] }
 base64 = "0.22"
 getrandom = "0.3"

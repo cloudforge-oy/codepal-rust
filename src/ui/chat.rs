@@ -732,7 +732,7 @@ fn composer(s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
             tx.open_files(FileDialogOptions { title: "Attach images".into(), filters, ..Default::default() }, |s: &mut App, answer, _| {
                 match answer {
                     Ok(paths) => attach_files(s, &paths.unwrap_or_default()),
-                    Err(e) => s.chat.error(format!("The file dialog did not open: {e:?}")),
+                    Err(e) => s.chat.error(format!("The file dialog did not open: {e}")),
                 }
             });
         }))
