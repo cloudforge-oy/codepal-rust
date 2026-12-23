@@ -47,7 +47,7 @@ VIAddVersionKey /LANG=1033 "CompanyName" "${PUBLISHER}"
 
 Section "Install"
   SetOutPath "$INSTDIR"
-  File /r "${SOURCE_DIR}/*.*"
+  File /r "${SOURCE_DIR}\*.*"
 
   WriteUninstaller "$INSTDIR\Uninstall.exe"
 
