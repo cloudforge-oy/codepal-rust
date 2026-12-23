@@ -489,6 +489,7 @@ mod tests {
         assert!(r.is_error && fs::read_to_string(dir.path().join("t")).unwrap() == "a b");
     }
 
+    #[cfg(unix)] // Windows has no pipes among its files
     #[test]
     fn a_named_pipe_does_not_hang() {
         let dir = tempfile::tempdir().unwrap();

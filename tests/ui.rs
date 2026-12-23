@@ -76,7 +76,7 @@ fn edit() -> Answer {
 #[test]
 fn an_edit_waits_for_yes_then_updates_the_open_file() {
     let mut w = window(vec![edit(), text("done")]);
-    let note = std::fs::canonicalize(w.dir.path().join("note.txt")).unwrap();
+    let note = codepal::platform::canonicalize(&w.dir.path().join("note.txt")).unwrap();
     w.rt.update(|s, tx| s.open_file(&note, None, tx));
     w.rt.frame(0.016);
     w.send("Change it.");
@@ -147,7 +147,7 @@ fn a_rejected_key_shows_the_banner() {
 #[test]
 fn typing_edits_the_file_and_ctrl_s_saves_it() {
     let mut w = window(vec![]);
-    let note = std::fs::canonicalize(w.dir.path().join("note.txt")).unwrap();
+    let note = codepal::platform::canonicalize(&w.dir.path().join("note.txt")).unwrap();
     w.rt.update(|s, tx| s.open_file(&note, Some(2), tx));
     for _ in 0..3 {
         w.rt.frame(0.016);
@@ -173,7 +173,7 @@ fn codepals_own_files_are_never_context() {
     let file = w.rt.state.mcp_file();
     std::fs::create_dir_all(file.parent().unwrap()).unwrap();
     std::fs::write(&file, "{}").unwrap();
-    let file = std::fs::canonicalize(file).unwrap();
+    let file = codepal::platform::canonicalize(&file).unwrap();
     w.rt.update(|s, tx| s.open_file(&file, None, tx));
     assert!(w.rt.state.editor.active().is_some() && w.rt.state.context().is_none());
 }

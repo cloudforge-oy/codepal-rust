@@ -19,7 +19,7 @@ jobs:
           # The oldest runner, so that the .deb also installs on older systems.
           - { os: ubuntu-22.04, script: deb.sh, files: "dist/*.deb" }
           - { os: windows-latest, script: windows.sh, files: "dist/CodePal-*" }
-          - { os: macos-14, script: mac.sh, files: "dist/*.dmg" }
+          - { os: macos-15, script: mac.sh, files: "dist/*.dmg" }
           - { os: macos-15-intel, script: mac.sh, files: "dist/*.dmg" }
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
