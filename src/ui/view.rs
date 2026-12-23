@@ -122,7 +122,7 @@ fn questions(s: &App, k: &Kit, layer: &mut Vec<El>) {
         question(k, layer, "confirm-dialog", title, message, |s| s.confirm = None, buttons);
     } else if let Some((folder, _)) = &s.trust {
         let message = format!(
-            "{} brings its own MCP servers (.pi/mcp.json). Starting them runs programs chosen by whoever wrote the project. Only trust folders whose authors you trust. CodePal remembers your answer.",
+            "{} brings its own MCP servers (.pi/mcp.json) or skills (.pi/skills, .agents/skills). Servers run programs, and skills tell the agent what to do, as chosen by whoever wrote the project. Only trust folders whose authors you trust. CodePal remembers your answer.",
             tildify(folder)
         );
         let buttons = vec![
@@ -130,6 +130,13 @@ fn questions(s: &App, k: &Kit, layer: &mut Vec<El>) {
             button("Trust and start", ButtonVariant::Contrast).on_press(|s: &mut App| s.answer_trust(Some(true))).build(k).key("trust"),
         ];
         question(k, layer, "trust-dialog", "Trust this folder?", message, |s| s.answer_trust(None), buttons);
+    } else if s.download.is_some() {
+        let message = "The browser tools need Chrome or Microsoft Edge, and neither is installed. CodePal can download Chrome for Testing (about 210 MB) from Google and keep it in its own folder.";
+        let buttons = vec![
+            button("Not now", ButtonVariant::Outline).on_press(|s: &mut App| s.answer_download(false)).build(k).key("not-now"),
+            button("Download", ButtonVariant::Contrast).on_press(|s: &mut App| s.answer_download(true)).build(k).key("download"),
+        ];
+        question(k, layer, "download-dialog", "Download a browser?", message.into(), |s| s.answer_download(false), buttons);
     }
 }
 

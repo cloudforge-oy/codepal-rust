@@ -3,6 +3,9 @@
 
 use std::path::Path;
 
+use crate::codemode;
+use crate::skills::{self, Skill};
+
 const BASE: &str = "You are CodePal, a coding agent inside a desktop app that pairs this chat with a code editor. \
 Help users inspect files, run commands, and modify code. \
 The user's workspace is the current working directory; files you create or change open \
@@ -14,7 +17,7 @@ block naming the file they have open and any text they selected — treat it as 
 - read: Read file contents
 - bash: Execute bash commands (ls, grep, find, etc.)
 - edit: Make precise file edits with exact text replacement, including multiple disjoint edits in one call
-- write: Create or overwrite files
+- write: Create or overwrite files{tools}
 
 Additional tools may be available.
 </tools>
@@ -25,7 +28,7 @@ Additional tools may be available.
 - Use edit for targeted changes. Batch changes to one file in a single call.
 - Each edits[].oldText must exactly and uniquely match the original file. Keep matches short and non-overlapping; merge nearby changes without including large unchanged regions.
 - Use write only for new files or complete rewrites.
-- Be concise in your responses
+{rules}- Be concise in your responses
 - Show file paths clearly when working with files
 </rules>";
 
@@ -52,9 +55,43 @@ fn context(cwd: &Path) -> Vec<(String, String)> {
     found
 }
 
-pub fn system(cwd: &Path) -> String {
-    let mut out = BASE.to_owned();
-    let files = context(cwd);
+pub struct Parts<'a> {
+    pub cwd: &'a Path,
+    pub skills: &'a [Skill],
+    pub browser: bool,
+    pub codemode: bool,
+    /// MCP servers whose tools only scripts can call: name and one line about it.
+    pub servers: &'a [(String, String)],
+}
+
+/// The servers in at most `MAX_SERVERS` characters, their descriptions cut first.
+fn servers(list: &[(String, String)]) -> String {
+    const MAX_SERVERS: usize = 4096;
+    let mut out = String::new();
+    for (i, (name, about)) in list.iter().enumerate() {
+        let about: String = about.chars().take(250).collect();
+        let line = if about.is_empty() { format!("\n- {name} (codemode)") } else { format!("\n- {name} (codemode): {about}") };
+        if out.len() + line.len() > MAX_SERVERS {
+            out.push_str(&format!("\n- … {} more; find their tools with searchTools()", list.len() - i));
+            break;
+        }
+        out.push_str(&line);
+    }
+    out
+}
+
+pub fn system(p: &Parts) -> String {
+    let mut tools = String::new();
+    if p.browser {
+        tools.push_str("\n- browser: Browse web pages: open, snapshot, click, fill, screenshot");
+    }
+    let mut rules = String::new();
+    if p.codemode {
+        tools.push_str("\n- codemode: Run JavaScript that calls other tools");
+        rules = format!("- {}\n", codemode::RULE);
+    }
+    let mut out = BASE.replace("{tools}", &tools).replace("{rules}", &rules);
+    let files = context(p.cwd);
     if !files.is_empty() {
         out.push_str("\n\n<project_context>\nProject-specific instructions and guidelines:");
         for (path, text) in files {
@@ -62,7 +99,14 @@ pub fn system(cwd: &Path) -> String {
         }
         out.push_str("\n</project_context>");
     }
-    out.push_str(&format!("\n\n<cwd>\n{}\n</cwd>", cwd.display()));
+    out.push_str(&skills::prompt(p.skills));
+    if !p.servers.is_empty() {
+        let list = servers(p.servers);
+        out.push_str(&format!(
+            "\n\n<mcp_servers>\nMCP servers whose tools are not declared to you. Call the tools of `codemode` servers from codemode scripts.{list}\n</mcp_servers>"
+        ));
+    }
+    out.push_str(&format!("\n\n<cwd>\n{}\n</cwd>", p.cwd.display()));
     out
 }
 
@@ -78,7 +122,16 @@ mod tests {
         std::fs::write(dir.path().join("AGENTS.md"), "OUTER").unwrap();
         std::fs::write(inner.join("CLAUDE.md"), "INNER").unwrap();
         std::fs::write(inner.join("AGENTS.md"), "PREFERRED").unwrap();
-        let s = system(&inner);
+        let servers = [("mcp__a".to_owned(), "Sums".to_owned()), ("mcp__b".to_owned(), String::new())];
+        let parts = Parts { cwd: &inner, skills: &[], browser: false, codemode: false, servers: &[] };
+        let s = system(&parts);
+        assert!(!s.contains("codemode") && !s.contains("- browser") && !s.contains('{'));
+        let full = system(&Parts { browser: true, codemode: true, servers: &servers, ..parts });
+        assert!(
+            full.contains("- codemode: ")
+                && full.contains("- browser: ")
+                && full.contains("- mcp__a (codemode): Sums\n- mcp__b (codemode)\n")
+        );
         assert!(s.find("OUTER").unwrap() < s.find("PREFERRED").unwrap());
         assert!(!s.contains("INNER"));
     }

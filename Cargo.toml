@@ -1,6 +1,6 @@
 [package]
 name = "codepal"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.99"
 description = "Coding agent desktop app in Rust, on the Rune UI framework, talking to the cloudcode.one gateway."
@@ -15,20 +15,39 @@ rune = { git = "https://github.com/anomalyco/rune", rev = "d7b709951c2d1fba230ba
 rune-kit = { git = "https://github.com/anomalyco/rune", rev = "d7b709951c2d1fba230ba063fa731eec51fa3edf", default-features = false, features = ["syntax", "markdown", "code-editor", "shell-layout"] }
 base64 = "0.22"
 getrandom = "0.3"
-keyring = { version = "3", default-features = false, features = ["async-secret-service", "async-io", "crypto-rust"] }
+ignore = "0.4"
 libc = "0.2"
+regex = "1"
+rquickjs = "0.15"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
+serde_yaml_ng = "0.10"
 sha2 = "0.10"
+tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
 unicode-normalization = "0.1"
 ureq = { version = "3", features = ["json"] }
 url = "2"
+zip = { version = "9", default-features = false, features = ["deflate"] }
+
+# The system's own store of secrets.
+[target.'cfg(target_os = "linux")'.dependencies]
+keyring = { version = "3", default-features = false, features = ["async-secret-service", "async-io", "crypto-rust"] }
+[target.'cfg(target_os = "macos")'.dependencies]
+keyring = { version = "3", default-features = false, features = ["apple-native"] }
+[target.'cfg(windows)'.dependencies]
+keyring = { version = "3", default-features = false, features = ["windows-native"] }
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"
 
 [dev-dependencies]
 tempfile = "3"
 
 [profile.dev]
 debug = "line-tables-only"
+
+# QuickJS is slow without it.
+[profile.dev.package.rquickjs-sys]
+opt-level = 3
 
 [profile.release]
 strip = true

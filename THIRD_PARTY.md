@@ -1,10 +1,12 @@
 # Third-party material in this repository
 
-Rust crates are listed with their versions in `Cargo.lock` and carry their own licences.
+Rust crates are listed with their versions in `Cargo.lock` and carry their own licences;
+`scripts/licenses.py` collects them into the `CRATES.txt` that the installers contain.
 
 ## pi
 
-The system prompt, the read, bash, edit and write tools, and compaction in `src/agent` follow
+The system prompt, the read, bash, edit and write tools, and compaction in `src/agent`, skills in
+`src/skills.rs`, and codemode's description and behaviour in `src/codemode` follow
 https://github.com/earendil-works/pi.
 
 ```text
@@ -30,6 +32,12 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
+
+## Playwright
+
+No Playwright code is included. The browser tool's commands, the layout of its results and the
+code it records follow the Playwright CLI, Copyright (c) Microsoft Corporation, Apache License 2.0,
+https://github.com/microsoft/playwright-cli.
 
 ## Lucide
 

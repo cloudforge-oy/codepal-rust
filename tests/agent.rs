@@ -200,6 +200,7 @@ fn overflow_compacts_and_tries_again() {
     assert!(events.contains(&Event::TextEnd("recovered".into())), "{:?}", events.iter().rev().take(5).collect::<Vec<_>>());
 }
 
+#[cfg(unix)] // links need rights on Windows
 #[test]
 fn reading_outside_the_folder_asks() {
     let outside = tempfile::tempdir().unwrap();
@@ -224,4 +225,72 @@ fn a_model_without_vision_gets_no_images() {
     s.host.settled(1);
     let body = s.gateway.bodies()[0].to_string();
     assert!(!body.contains("AAAA") && body.contains("cannot see images"));
+}
+
+fn skill(dir: &std::path::Path, name: &str) {
+    let dir = dir.join(name);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("SKILL.md"), format!("---\nname: {name}\ndescription: Knows {name}\n---\nThe steps of {name}.\n")).unwrap();
+}
+
+#[test]
+fn skills_are_listed_read_without_asking_and_expanded() {
+    for trust in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().join("project");
+        std::fs::create_dir_all(cwd.join(".git")).unwrap();
+        skill(&cwd.join(".pi/skills"), "theirs");
+        skill(&dir.path().join("skills"), "mine");
+        let file = dir.path().join("skills/mine/SKILL.md");
+        let gateway = MockGateway::new(vec![calls(&[("read", json!({"path": file}))]), text("done"), text("done")]);
+        let host = Arc::new(Recorder { trust, ..Default::default() });
+        let s = session(&gateway, &cwd, dir.path().join("mcp.json"), &host, 200_000);
+        s.send("Go.".into(), vec![], WhileBusy::Steer);
+        host.settled(1);
+        assert_eq!(host.asked("read"), 0, "a skill lies outside the folder but is part of CodePal");
+        assert!(host.ends()[0].2.contains("The steps of mine."));
+        let system = gateway.bodies()[0]["system"].to_string();
+        assert!(system.contains("Knows mine"));
+        assert_eq!(system.contains("Knows theirs"), trust, "a project's skills need trust");
+        s.send("/skill:mine now".into(), vec![], WhileBusy::Steer);
+        host.settled(2);
+        let sent = gateway.bodies()[2]["messages"].as_array().unwrap().last().unwrap().to_string();
+        assert!(sent.contains("The steps of mine.") && sent.contains("now"), "{sent}");
+        s.close();
+    }
+}
+
+/// The browser itself is tested in tests/browser.rs; this is its place in the session.
+#[test]
+fn the_browser_asks_by_command_and_shows_the_model_its_pictures() {
+    let dir = tempfile::tempdir().unwrap();
+    let page = "data:text/html,<title>T</title><button>Go</button>";
+    let gateway = MockGateway::new(vec![
+        calls(&[
+            ("browser", json!({"command": "snapshot"})),
+            ("browser", json!({"command": "open", "args": [page]})),
+            ("browser", json!({"command": "screenshot"})),
+            ("browser", json!({"command": "eval", "args": ["document.title='blocked'"]})),
+            ("browser", json!({"command": "eval", "args": ["document.title"]})),
+        ]),
+        text("done"),
+    ]);
+    let host = Arc::new(Recorder::default());
+    let s = session_with(&gateway, dir.path(), dir.path().join("mcp.json"), &host, 200_000, |c| {
+        let mut options = codepal::browser::Options::new(&c.cwd, &dir.path().join("data"));
+        options.headed = false;
+        c.browser = Some(options);
+    });
+    s.send("Go.".into(), vec![], WhileBusy::Steer);
+    host.settled(1);
+    assert_eq!((host.asked("browser open "), host.asked("browser eval "), host.asked("browser")), (1, 2, 3), "looking is free");
+    let errors: Vec<bool> = host.ends().iter().map(|e| e.1).collect();
+    assert_eq!(errors, [true, false, false, true, false], "{:?}", host.ends());
+    assert!(host.ends()[4].2.contains("\"T\""), "the denied script did not run");
+    let bodies = gateway.bodies();
+    assert!(bodies[0]["tools"].to_string().contains("\"browser\""));
+    let shot = &bodies[1]["messages"][2]["content"][2]["content"][1];
+    assert_eq!((&shot["type"], &shot["source"]["media_type"]), (&json!("image"), &json!("image/png")));
+    s.close();
+    assert_eq!(std::fs::read_dir(dir.path().join("data/browser")).unwrap().count(), 0, "closing ends the browser");
 }

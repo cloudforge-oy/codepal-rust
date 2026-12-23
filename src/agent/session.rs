@@ -3,6 +3,7 @@
 
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -12,14 +13,18 @@ use serde_json::{Value, json};
 use super::gateway::{Delta, Failure, Gateway, Reply, Request, ToolCall};
 use super::tools::{self, ToolOutput};
 use super::{Cancel, Event, FileChange, compact, prompt};
+use crate::browser::{self, Browser};
 use crate::catalog::Model;
+use crate::codemode;
 use crate::mcp::client::{self, Client};
-use crate::mcp::config::{self, Live, Server, State, ToolInfo};
+use crate::mcp::config::{self, Exposure, Live, Server, State, ToolInfo};
+use crate::skills::{self, Skill};
 
 /// Smaller limits cut large write/edit calls off mid-JSON with the weaker models.
 const MAX_TOKENS: u32 = 32_768;
 const _: () = assert!(compact::RESERVE >= MAX_TOKENS as u64);
 const MAX_RETRIES: u32 = 3;
+const NO_BROWSER: &str = "The browser is not available in this conversation.";
 const MAX_SNAPSHOT: u64 = 1_000_000;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -33,14 +38,20 @@ pub trait Host: Send + Sync + 'static {
     fn event(&self, event: Event);
     /// Asks the user about a tool call. Blocks until they answer or `cancel` is set.
     fn approve(&self, tool: &str, input: &Value, cancel: &Cancel) -> Decision;
-    /// Whether to start the MCP servers the folder brings along. Blocks likewise.
+    /// Whether to use the MCP servers and skills the folder brings along. Blocks likewise.
     fn trust_project(&self, folder: &Path, cancel: &Cancel) -> bool;
+    /// Whether to download Chromium: the agent wants a browser and there is none. Blocks likewise.
+    fn download_browser(&self, cancel: &Cancel) -> bool;
 }
 
 pub struct Config {
     pub cwd: PathBuf,
     /// CodePal's own mcp.json.
     pub mcp_config: PathBuf,
+    /// The user's home folder, whose `.agents/skills` apply everywhere.
+    pub home: PathBuf,
+    /// `None`: the agent gets no browser.
+    pub browser: Option<browser::Options>,
     pub gateway: Gateway,
     pub models: Vec<Model>,
     pub model: String,
@@ -91,6 +102,7 @@ struct McpServer {
 struct Mcp {
     servers: Vec<McpServer>,
     errors: Vec<String>,
+    skills: Vec<Skill>,
     /// Every server has connected or failed.
     ready: bool,
 }
@@ -105,6 +117,11 @@ struct Inner {
     idle: Condvar,
     mcp: Mutex<Mcp>,
     mcp_ready: Condvar,
+    browser: Option<Browser>,
+    /// Held while the user is asked: scripts can make several calls at once.
+    asking: Mutex<()>,
+    /// What codemode scripts keep between calls.
+    store: Mutex<codemode::Store>,
     closing: Cancel,
 }
 
@@ -123,6 +140,7 @@ impl Session {
         let inner = Arc::new(Inner {
             model: Mutex::new(config.model.clone()),
             models: Mutex::new(config.models.clone()),
+            browser: config.browser.clone().map(Browser::new),
             config,
             host,
             messages: Mutex::default(),
@@ -130,6 +148,8 @@ impl Session {
             idle: Condvar::new(),
             mcp: Mutex::default(),
             mcp_ready: Condvar::new(),
+            asking: Mutex::default(),
+            store: Mutex::default(),
             closing: Cancel::default(),
         });
         let i = inner.clone();
@@ -214,7 +234,17 @@ impl Session {
         self.inner.wait_for_mcp(&Cancel::default());
     }
 
-    /// Stops the run and the MCP servers. Blocks for a few seconds at most.
+    /// Records what the user does in the conversation's browser, opening it if needed. Blocks.
+    pub fn record_start(&self) -> Result<(), String> {
+        let inner = &self.inner;
+        inner.browser.as_ref().ok_or(NO_BROWSER)?.record_start(&inner.closing, &inner.browser_ui(&inner.closing))
+    }
+
+    pub fn record_stop(&self) -> Result<browser::Recording, String> {
+        self.inner.browser.as_ref().ok_or(NO_BROWSER)?.record_stop()
+    }
+
+    /// Stops the run, the MCP servers and the browser. Blocks for a few seconds at most.
     pub fn close(&self) {
         self.inner.closing.cancel();
         self.abort();
@@ -232,6 +262,9 @@ impl Session {
             for c in &clients {
                 scope.spawn(|| c.shutdown());
             }
+            if let Some(b) = &self.inner.browser {
+                b.close();
+            }
         });
     }
 }
@@ -243,19 +276,45 @@ struct McpTool {
     tool: client::Tool,
     client: Arc<Client>,
     trusted_read_only: bool,
+    /// `mcp__server`
+    namespace: String,
+    /// What the server is for: from its settings, or its own first line.
+    about: String,
+    exposure: Exposure,
+}
+
+/// What this turn can use beyond the built-in tools.
+struct Kit {
+    mcp: Vec<McpTool>,
+    skills: Vec<Skill>,
+}
+
+impl Kit {
+    /// Codemode is there when some tool can only be reached through it.
+    fn codemode(&self) -> bool {
+        self.mcp.iter().any(|t| t.exposure == Exposure::Codemode)
+    }
 }
 
 impl Inner {
+    /// CodePal's own folder.
+    fn data(&self) -> &Path {
+        self.config.mcp_config.parent().unwrap_or(&self.config.mcp_config)
+    }
+
     // ------------------------------------------------------------ MCP
     fn connect_mcp(&self) {
         let project = self.config.cwd.join(".pi").join("mcp.json");
         // The user's own folder of settings is not a project's.
-        let asks = project.is_file() && project != self.config.mcp_config;
+        let own_file = project == self.config.mcp_config;
+        let skills = |trusted| skills::load(&self.config.cwd, &self.config.home, self.data(), trusted);
+        let asks = (project.is_file() && !own_file) || !skills::project_files(&self.config.cwd, &self.config.home).is_empty();
         let trusted = asks && self.host.trust_project(&self.config.cwd, &self.closing);
-        let (servers, errors) = config::session_servers(&self.config.mcp_config, trusted.then_some(project.as_path()));
+        let (servers, errors) = config::session_servers(&self.config.mcp_config, (trusted && !own_file).then_some(project.as_path()));
         {
             let mut mcp = lock(&self.mcp);
             mcp.errors = errors.clone();
+            mcp.skills = skills(trusted);
             mcp.servers = servers.iter().map(|s| McpServer { server: s.clone(), state: State::Connecting, client: None }).collect();
         }
         if !servers.is_empty() {
@@ -313,13 +372,21 @@ impl Inner {
         let mut out: Vec<McpTool> = Vec::new();
         for s in &lock(&self.mcp).servers {
             let Some(c) = &s.client else { continue };
+            let about = s.server.entry["description"].as_str().map(str::trim).filter(|d| !d.is_empty()).unwrap_or(&c.instructions);
             for tool in &c.tools {
+                let exposure = s.server.exposure(&tool.name);
+                if exposure == Exposure::Hidden {
+                    continue;
+                }
                 out.push(McpTool {
                     name: client::tool_name(&s.server.name, &tool.name, |n| out.iter().any(|t| t.name == n)),
                     // The hint is the server's own claim: believed only for servers the user added.
                     trusted_read_only: tool.read_only && !s.server.project,
                     tool: tool.clone(),
                     client: c.clone(),
+                    namespace: client::namespace(&s.server.name),
+                    about: about.lines().next().unwrap_or("").trim().to_owned(),
+                    exposure,
                 });
             }
         }
@@ -372,7 +439,7 @@ impl Inner {
         }
         let left = run.follow_up.len();
         drop(run);
-        self.push_user(taken.into_iter().flat_map(Message::blocks));
+        taken.into_iter().for_each(|m| self.push_message(m));
         self.host.event(Event::Queue(left));
         true
     }
@@ -381,16 +448,49 @@ impl Inner {
     /// next request includes them.
     fn stop(&self) {
         let mut run = std::mem::take(&mut *lock(&self.run));
-        self.push_user(run.steer.drain(..).chain(run.follow_up.drain(..)).flat_map(Message::blocks));
+        run.steer.drain(..).chain(run.follow_up.drain(..)).for_each(|m| self.push_message(m));
+    }
+
+    /// Adds what the user wrote, with a `/skill:name` replaced by the skill's text.
+    fn push_message(&self, mut message: Message) {
+        message.text = skills::expand(&message.text, &lock(&self.mcp).skills);
+        self.push_user(message.blocks());
+    }
+
+    /// The tools the model is told of.
+    fn definitions(&self, kit: &Kit) -> Vec<Value> {
+        let mut out = tools::definitions();
+        out.extend(self.browser.as_ref().map(|_| browser::definition()));
+        let direct = kit.mcp.iter().filter(|t| t.exposure == Exposure::Direct);
+        out.extend(direct.map(|t| json!({ "name": t.name, "description": t.tool.description, "input_schema": t.tool.schema })));
+        if kit.codemode() {
+            for t in &mut out {
+                let name = t["name"].as_str().unwrap_or("");
+                let resolves = if name.starts_with("mcp__") { "{ content, structuredContent?, isError? }" } else { script_output(name) };
+                let id = codemode::declare::identifier(name);
+                let about = t["description"].as_str().unwrap_or("");
+                t["description"] = format!("{about}\n\nCodemode: `tools.{id}(args)` resolves to `{resolves}`.").into();
+            }
+            out.push(codemode::definition());
+        }
+        out
     }
 
     fn turn(&self, message: Message, cancel: &Cancel) {
-        self.push_user(message.blocks());
         self.wait_for_mcp(cancel);
-        let mcp = self.mcp_tools();
-        let mut definitions = tools::definitions();
-        definitions.extend(mcp.iter().map(|t| json!({ "name": t.name, "description": t.tool.description, "input_schema": t.tool.schema })));
-        let system = prompt::system(&self.config.cwd);
+        let kit = Kit { mcp: self.mcp_tools(), skills: lock(&self.mcp).skills.clone() };
+        self.push_message(message);
+        let definitions = self.definitions(&kit);
+        let mut servers: Vec<(String, String)> =
+            kit.mcp.iter().filter(|t| t.exposure == Exposure::Codemode).map(|t| (t.namespace.clone(), t.about.clone())).collect();
+        servers.dedup();
+        let system = prompt::system(&prompt::Parts {
+            cwd: &self.config.cwd,
+            skills: &kit.skills,
+            browser: self.browser.is_some(),
+            codemode: kit.codemode(),
+            servers: &servers,
+        });
 
         let mut compacted_for_overflow = false;
         loop {
@@ -445,7 +545,7 @@ impl Inner {
             } else {
                 // Every call needs a result, also after a stop: the gateway rejects a
                 // conversation with an unanswered call.
-                let results: Vec<Value> = reply.calls.iter().map(|c| self.call(c, &mcp, cancel)).collect();
+                let results: Vec<Value> = reply.calls.iter().map(|c| self.call(c, &kit, cancel)).collect();
                 self.push_user(results);
                 if cancel.is_cancelled() {
                     return self.stop();
@@ -535,68 +635,180 @@ impl Inner {
     }
 
     // ------------------------------------------------------------ tools
-    /// Whether `read` may go ahead without asking: only inside the open folder, links followed, and
-    /// never in CodePal's own folder, whose mcp.json can hold keys.
-    fn reads_freely(&self, input: &Value) -> bool {
-        let real = |p: &Path| std::fs::canonicalize(p).ok();
+    /// Whether `read` may go ahead without asking: inside a skill or the open folder, links followed, and
+    /// never elsewhere in CodePal's own folder, whose mcp.json can hold keys.
+    fn reads_freely(&self, input: &Value, skills: &[Skill]) -> bool {
+        let real = |p: &Path| crate::platform::canonicalize(p).ok();
         let Some(cwd) = real(&self.config.cwd) else { return false };
         // A file that does not exist gives an error either way.
         let Some(file) = input["path"].as_str().and_then(|p| real(&tools::resolve(&cwd, p))) else { return true };
-        let own = self.config.mcp_config.parent().and_then(real).filter(|own| !cwd.starts_with(own));
-        file.starts_with(&cwd) && !own.is_some_and(|own| file.starts_with(own))
+        let own = real(self.data()).filter(|own| !cwd.starts_with(own));
+        skills::owns(skills, &file) || (file.starts_with(&cwd) && !own.is_some_and(|own| file.starts_with(own)))
     }
 
-    /// Runs one call, asking first where the gate says so, and returns its result block.
-    fn call(&self, call: &ToolCall, mcp: &[McpTool], cancel: &Cancel) -> Value {
+    /// Runs one call of the model's and returns its result block.
+    fn call(&self, call: &ToolCall, kit: &Kit, cancel: &Cancel) -> Value {
         let shown = call.input.clone().unwrap_or_else(Value::String);
-        let server = mcp.iter().find(|t| t.name == call.name);
-        let start = || self.host.event(Event::ToolStart { id: call.id.clone(), name: call.name.clone(), args: shown.clone() });
-        let mut file = None;
-        let mut ms = 0;
-        let output = if cancel.is_cancelled() {
-            start();
-            ToolOutput::err("Interrupted by the user")
-        } else if let Err(raw) = &call.input {
-            start();
-            let cut = "The arguments are not a complete JSON object; the reply was probably cut off. Try again with a smaller call.";
-            ToolOutput::err(format!("{cut} Received {} bytes.", raw.len()))
-        } else {
-            // Everything asks unless it is known to only read.
-            let free = (call.name == "read" && self.reads_freely(&shown)) || server.is_some_and(|t| t.trusted_read_only);
-            let known = server.is_some() || matches!(call.name.as_str(), "read" | "bash" | "edit" | "write");
-            let decision = if free || !known { Decision::Approve } else { self.host.approve(&call.name, &shown, cancel) };
-            start();
-            match decision {
-                _ if cancel.is_cancelled() => ToolOutput::err("Interrupted by the user"),
-                Decision::Deny(reason) => ToolOutput::err(reason),
-                Decision::Approve => {
-                    self.host.event(Event::Status(format!("Running {}…", call.name)));
-                    let began = Instant::now();
-                    let path = matches!(call.name.as_str(), "edit" | "write")
-                        .then(|| shown["path"].as_str().map(|p| tools::resolve(&self.config.cwd, p)))
-                        .flatten();
-                    let before = path.as_deref().and_then(snapshot);
-                    let out = match server {
-                        Some(t) => t.client.call(&t.tool.name, &shown, cancel),
-                        None => tools::run(&call.name, &shown, &self.config.cwd, cancel, &mut |text| {
-                            self.host.event(Event::ToolUpdate { id: call.id.clone(), text: text.into() });
-                        })
-                        .unwrap_or_else(|| ToolOutput::err(format!("Tool {} not found", call.name))),
-                    };
-                    ms = began.elapsed().as_millis() as u64;
-                    file = path.filter(|_| !out.is_error).map(|path| FileChange { after: snapshot(&path), before, line: out.line, path });
-                    out
+        let output = if cancel.is_cancelled() || call.input.is_err() {
+            self.host.event(Event::ToolStart { id: call.id.clone(), name: call.name.clone(), args: shown.clone() });
+            let output = match &call.input {
+                Err(raw) if !cancel.is_cancelled() => {
+                    let cut =
+                        "The arguments are not a complete JSON object; the reply was probably cut off. Try again with a smaller call.";
+                    ToolOutput::err(format!("{cut} Received {} bytes.", raw.len()))
                 }
-            }
+                _ => ToolOutput::err("Interrupted by the user"),
+            };
+            self.tool_end(&call.id, &call.name, &output, 0, None);
+            output
+        } else {
+            self.perform(&call.id, &call.name, &shown, kit, cancel, true)
         };
         let mut content = vec![json!({ "type": "text", "text": if output.text.is_empty() { "(no output)" } else { &output.text } })];
         content.extend(output.images.iter().map(|(mime, data)| image(mime, data)));
-        let mut text = output.text;
-        for _ in &output.images {
-            text.push_str("\n[image]");
-        }
-        self.host.event(Event::ToolEnd { id: call.id.clone(), name: call.name.clone(), is_error: output.is_error, text, ms, file });
         json!({ "type": "tool_result", "tool_use_id": call.id, "content": content, "is_error": output.is_error })
+    }
+
+    fn tool_end(&self, id: &str, name: &str, output: &ToolOutput, ms: u64, file: Option<FileChange>) {
+        let text = output.text.clone() + &"\n[image]".repeat(output.images.len());
+        self.host.event(Event::ToolEnd { id: id.into(), name: name.into(), is_error: output.is_error, text, ms, file });
+    }
+
+    /// Runs a tool, asking first where the gate says so. Scripts' calls come here too; `card` says
+    /// whether the chat shows this one.
+    fn perform(&self, id: &str, name: &str, input: &Value, kit: &Kit, cancel: &Cancel, card: bool) -> ToolOutput {
+        let server = kit.mcp.iter().find(|t| t.name == name);
+        let browser = self.browser.as_ref().filter(|_| name == browser::NAME);
+        let script = name == codemode::NAME && kit.codemode();
+        // Everything asks unless it is known to only read. A script's calls ask one by one.
+        let free = script
+            || (name == "read" && self.reads_freely(input, &kit.skills))
+            || (browser.is_some() && !browser::needs_approval(input))
+            || server.is_some_and(|t| t.trusted_read_only);
+        // What a script changes or runs is shown, also when the user allowed it for good.
+        let card = card || !free;
+        let known = server.is_some() || browser.is_some() || matches!(name, "read" | "bash" | "edit" | "write");
+        let decision = if free || !known {
+            Decision::Approve
+        } else {
+            // "Don't ask again" for the browser covers one command.
+            let gate = match browser {
+                Some(_) => format!("{name} {}", input["command"].as_str().unwrap_or("?")),
+                None => name.to_owned(),
+            };
+            let _one_at_a_time = lock(&self.asking);
+            self.host.approve(&gate, input, cancel)
+        };
+        if card {
+            self.host.event(Event::ToolStart { id: id.into(), name: name.into(), args: input.clone() });
+        }
+        let mut file = None;
+        let mut ms = 0;
+        let output = match decision {
+            _ if cancel.is_cancelled() => ToolOutput::err("Interrupted by the user"),
+            Decision::Deny(reason) => ToolOutput::err(reason),
+            Decision::Approve => {
+                self.host.event(Event::Status(format!("Running {name}…")));
+                let began = Instant::now();
+                let path =
+                    matches!(name, "edit" | "write").then(|| input["path"].as_str().map(|p| tools::resolve(&self.config.cwd, p))).flatten();
+                let before = path.as_deref().and_then(snapshot);
+                let out = if let Some(t) = server {
+                    t.client.call(&t.tool.name, input, cancel)
+                } else if let Some(b) = browser {
+                    b.run(input, cancel, &self.browser_ui(cancel))
+                } else if script {
+                    self.script(id, input, kit, cancel)
+                } else {
+                    let mut update = |text: &str| {
+                        if card {
+                            self.host.event(Event::ToolUpdate { id: id.into(), text: text.into() });
+                        }
+                    };
+                    tools::run(name, input, &self.config.cwd, cancel, &mut update)
+                        .unwrap_or_else(|| ToolOutput::err(format!("Tool {name} not found")))
+                };
+                ms = began.elapsed().as_millis() as u64;
+                file = path.filter(|_| !out.is_error).map(|path| FileChange { after: snapshot(&path), before, line: out.line, path });
+                out
+            }
+        };
+        if card {
+            self.tool_end(id, name, &output, ms, file);
+        }
+        output
+    }
+
+    /// Runs a codemode script. Of its calls the chat shows those that ask, not those that only look.
+    fn script(&self, id: &str, input: &Value, kit: &Kit, cancel: &Cancel) -> ToolOutput {
+        let Some(code) = input["code"].as_str() else { return ToolOutput::err("Invalid arguments: \"code\" must be a string.") };
+        let calls = AtomicUsize::new(0);
+        let execute = |name: &str, args: Value, cancel: &Cancel| {
+            let id = format!("{id}/{}", calls.fetch_add(1, Ordering::Relaxed) + 1);
+            let out = self.perform(&id, name, &args, kit, cancel, false);
+            match (out.value, out.images.into_iter().next()) {
+                (Some(value), _) => Ok(value),
+                _ if out.is_error => Err(out.text),
+                (None, Some((mime, data))) => Ok(json!({ "type": "image", "data": data, "mimeType": mime, "note": out.text })),
+                (None, None) => Ok(out.text.into()),
+            }
+        };
+        let mut store = lock(&self.store).clone();
+        let out = codemode::run(code, &self.script_kit(kit), &mut store, &execute, cancel);
+        *lock(&self.store) = store;
+        out
+    }
+
+    /// The tools a script can call, as it sees them.
+    fn script_kit(&self, kit: &Kit) -> codemode::Kit {
+        let mut out = codemode::Kit::default();
+        let built_in = tools::definitions().into_iter().chain(self.browser.as_ref().map(|_| browser::definition()));
+        out.tools.extend(built_in.map(|t| {
+            let name = t["name"].as_str().unwrap_or("").to_owned();
+            codemode::Tool {
+                description: t["description"].as_str().unwrap_or("").into(),
+                schema: t["input_schema"].clone(),
+                output: script_output(&name).into(),
+                namespace: None,
+                name,
+            }
+        }));
+        for t in &kit.mcp {
+            let namespace = out.namespaces.iter().position(|n| n.name == t.namespace).unwrap_or_else(|| {
+                let (description, instructions) = (t.about.clone(), t.client.instructions.clone());
+                out.namespaces.push(codemode::Namespace { name: t.namespace.clone(), description, instructions });
+                out.namespaces.len() - 1
+            });
+            let structured = t.tool.output.as_ref().map_or("unknown".into(), codemode::declare::of);
+            out.tools.push(codemode::Tool {
+                name: t.name.clone(),
+                description: t.tool.description.clone(),
+                schema: t.tool.schema.clone(),
+                output: format!("{{ content: Array<unknown>; structuredContent?: {structured}; isError?: boolean; }}"),
+                namespace: Some(namespace),
+            });
+        }
+        out
+    }
+
+    // ------------------------------------------------------------ browser
+    fn browser_ui<'a>(&'a self, cancel: &'a Cancel) -> browser::Ui<'a> {
+        browser::Ui {
+            download: Box::new(move || {
+                let _one_at_a_time = lock(&self.asking);
+                self.host.download_browser(cancel)
+            }),
+            progress: Box::new(|line| self.host.event(Event::Status(line.into()))),
+        }
+    }
+}
+
+/// What a script's call of a built-in tool resolves to.
+fn script_output(tool: &str) -> &'static str {
+    match tool {
+        "bash" => "{ output: string; truncated: boolean; full_output_path?: string; exit_code: number; wall_time_seconds: number; }",
+        "read" | "browser" => "string | { type: \"image\"; data: string; mimeType: string; note: string; }",
+        _ => "string",
     }
 }
 

@@ -30,6 +30,9 @@ impl Host for Terminal {
     fn trust_project(&self, _: &Path, _: &Cancel) -> bool {
         false
     }
+    fn download_browser(&self, _: &codepal::agent::Cancel) -> bool {
+        false
+    }
 }
 
 fn main() {
@@ -45,6 +48,8 @@ fn main() {
     let host = Arc::new(Terminal(Mutex::new(tx), Mutex::default()));
     let base = std::env::var("CLOUDCODE_BASE_URL").unwrap_or_else(|_| "https://api.cloudcode.one".into());
     let config = Config {
+        home: codepal::platform::home(),
+        browser: None,
         cwd: work.clone(),
         mcp_config: work.join("none.json"),
         gateway: Gateway::new(&normalize_base(&base), Key::new(Some(token.unwrap_or_else(|| "sk-invalid-smoke-test".into())))),

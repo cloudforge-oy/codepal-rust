@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=CodePal (Rust)
+Comment=Coding agent with an editor
+Exec=codepal-rust %f
+Icon=codepal-rust
+Terminal=false
+Categories=Development;IDE;
+MimeType=inode/directory;
+StartupWMClass=codepal-rust

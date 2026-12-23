@@ -1,3 +1,6 @@
+// No console window beside the app.
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 use std::path::PathBuf;
 
 use codepal::store;
@@ -19,5 +22,5 @@ fn main() {
         poll: Some(ui::poll),
         ..AppSpec::without_init(app.title(), (1280.0, 800.0), view::view)
     };
-    spec.with_state(app).app_id("codepal").on_key_capture(ui::on_key).on_focus(ui::on_focus).on_close_request(ui::on_close).run();
+    spec.with_state(app).app_id("codepal-rust").on_key_capture(ui::on_key).on_focus(ui::on_focus).on_close_request(ui::on_close).run();
 }

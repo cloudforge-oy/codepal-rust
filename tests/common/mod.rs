@@ -165,6 +165,9 @@ pub struct Recorder {
     pub events: Mutex<Vec<Event>>,
     pub approvals: Mutex<Vec<String>>,
     pub trust: bool,
+    /// The answer to "download a browser?", and how often it was asked.
+    pub download: bool,
+    pub offers: Mutex<usize>,
     /// Never answers; waits for the cancel.
     pub silent: bool,
     pub changed: Condvar,
@@ -185,6 +188,10 @@ impl Host for Recorder {
     }
     fn trust_project(&self, _: &Path, _: &Cancel) -> bool {
         self.trust
+    }
+    fn download_browser(&self, _: &Cancel) -> bool {
+        *self.offers.lock().unwrap() += 1;
+        self.download
     }
 }
 
@@ -230,13 +237,27 @@ pub fn model(window: u64) -> Model {
 }
 
 pub fn session(gateway: &MockGateway, cwd: &Path, mcp: PathBuf, host: &Arc<Recorder>, window: u64) -> Session {
-    let config = Config {
+    session_with(gateway, cwd, mcp, host, window, |_| {})
+}
+
+pub fn session_with(
+    gateway: &MockGateway,
+    cwd: &Path,
+    mcp: PathBuf,
+    host: &Arc<Recorder>,
+    window: u64,
+    change: impl FnOnce(&mut Config),
+) -> Session {
+    let mut config = Config {
         cwd: cwd.to_owned(),
+        home: mcp.with_file_name("home"),
         mcp_config: mcp,
+        browser: None,
         gateway: Gateway::new(&gateway.base, Key::new(Some("sk-test".into()))),
         models: vec![model(window)],
         model: "test".into(),
         retry_delay: Duration::from_millis(20),
     };
+    change(&mut config);
     Session::new(config, host.clone())
 }

@@ -16,7 +16,8 @@ use sha2::{Digest, Sha256};
 use super::config::Server;
 use crate::agent::Cancel;
 use crate::agent::gateway::{self, read_sse};
-use crate::agent::tools::{ToolOutput, signal_group};
+use crate::agent::tools::ToolOutput;
+use crate::platform;
 
 const PROTOCOL: &str = "2025-06-18";
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
@@ -50,6 +51,8 @@ pub struct Tool {
     pub description: String,
     pub schema: Value,
     pub read_only: bool,
+    /// The schema of its structured results.
+    pub output: Option<Value>,
 }
 
 type Waiting = Arc<Mutex<HashMap<u64, mpsc::Sender<Value>>>>;
@@ -78,6 +81,8 @@ pub struct Client {
     next: AtomicU64,
     timeout: Duration,
     pub tools: Vec<Tool>,
+    /// The server's own words on how to use it.
+    pub instructions: String,
 }
 
 /// Replaces `${NAME}` with the environment variable; an unset one is an error.
@@ -120,10 +125,10 @@ impl Client {
             Transport::Stdio(spawn(entry, cwd)?)
         };
         let timeout = entry["timeout"].as_f64().filter(|t| *t > 0.0 && *t < 1e6).map_or(CALL_TIMEOUT, Duration::from_secs_f64);
-        let mut client = Client { transport, next: AtomicU64::new(1), timeout, tools: Vec::new() };
+        let mut client = Client { transport, next: AtomicU64::new(1), timeout, tools: Vec::new(), instructions: String::new() };
         match client.handshake(cancel) {
-            Ok(tools) => {
-                client.tools = tools;
+            Ok((tools, instructions)) => {
+                (client.tools, client.instructions) = (tools, instructions);
                 Ok(client)
             }
             Err(e) => {
@@ -143,9 +148,9 @@ impl Client {
         }
     }
 
-    fn handshake(&self, cancel: &Cancel) -> Result<Vec<Tool>, Error> {
+    fn handshake(&self, cancel: &Cancel) -> Result<(Vec<Tool>, String), Error> {
         let info = json!({ "protocolVersion": PROTOCOL, "capabilities": {}, "clientInfo": { "name": "CodePal", "version": env!("CARGO_PKG_VERSION") } });
-        self.request("initialize", info, CONNECT_TIMEOUT, cancel)?;
+        let hello = self.request("initialize", info, CONNECT_TIMEOUT, cancel)?;
         self.initialized(cancel)?;
         let mut tools = Vec::new();
         let mut cursor = Value::Null;
@@ -161,6 +166,7 @@ impl Client {
                         .cloned()
                         .unwrap_or_else(|| json!({"type": "object", "properties": {}})),
                     read_only: t["annotations"]["readOnlyHint"].as_bool() == Some(true),
+                    output: t.get("outputSchema").filter(|s| s.is_object()).cloned(),
                 })
             }));
             cursor = page["nextCursor"].clone();
@@ -168,7 +174,7 @@ impl Client {
                 break;
             }
         }
-        Ok(tools)
+        Ok((tools, hello["instructions"].as_str().unwrap_or("").trim().to_owned()))
     }
 
     /// Over HTTP each message is a request of its own; servers want this one before any other.
@@ -191,7 +197,7 @@ impl Client {
     pub fn call(&self, tool: &str, args: &Value, cancel: &Cancel) -> ToolOutput {
         match self.request("tools/call", json!({ "name": tool, "arguments": args }), self.timeout, cancel) {
             Err(e) => ToolOutput::err(e.to_string()),
-            Ok(result) => output(&result),
+            Ok(result) => ToolOutput { value: Some(result.clone()), ..output(&result) },
         }
     }
 
@@ -278,10 +284,10 @@ impl Client {
                     return;
                 }
                 let pid = child.id();
-                signal_group(pid, "-TERM");
+                platform::kill_tree(pid, false);
                 std::thread::sleep(Duration::from_millis(500));
                 if matches!(child.try_wait(), Ok(None)) {
-                    signal_group(pid, "-KILL");
+                    platform::kill_tree(pid, true);
                     let _ = child.wait();
                 }
             }
@@ -300,12 +306,11 @@ fn send_line(stdin: &Mutex<Option<ChildStdin>>, message: &Value) -> Result<(), S
 }
 
 fn spawn(entry: &Value, cwd: &Path) -> Result<Stdio_, String> {
-    use std::os::unix::process::CommandExt;
     let command = entry["command"].as_str().filter(|c| !c.is_empty()).ok_or("no \"command\" or \"url\"")?;
     let args: Vec<String> =
         entry["args"].as_array().into_iter().flatten().filter_map(Value::as_str).map(expand).collect::<Result<_, _>>()?;
     let dir: PathBuf = entry["cwd"].as_str().map_or_else(|| cwd.to_owned(), |d| crate::agent::tools::resolve(cwd, d));
-    let mut child = Command::new(command)
+    let mut child = platform::own_tree(&mut Command::new(platform::program(command)))
         .args(args)
         .current_dir(dir)
         .env_remove("CLOUDCODE_TOKEN")
@@ -313,7 +318,6 @@ fn spawn(entry: &Value, cwd: &Path) -> Result<Stdio_, String> {
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .process_group(0)
         .spawn()
         .map_err(|e| format!("could not start {command}: {e}"))?;
     let (stdin, stdout, stderr) = (child.stdin.take(), child.stdout.take(), child.stderr.take());
@@ -463,10 +467,18 @@ fn output(result: &Value) -> ToolOutput {
     out
 }
 
+fn clean(name: &str) -> String {
+    name.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect()
+}
+
+/// `mcp__<server>`
+pub fn namespace(server: &str) -> String {
+    format!("mcp__{}", clean(server))
+}
+
 /// `mcp__<server>__<tool>` with everything but letters, digits and `_` replaced; long or taken
 /// names get a hash suffix.
 pub fn tool_name(server: &str, tool: &str, taken: impl Fn(&str) -> bool) -> String {
-    let clean = |s: &str| s.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect::<String>();
     let name = format!("mcp__{}__{}", clean(server), clean(tool));
     if name.len() <= MAX_NAME && !taken(&name) {
         return name;

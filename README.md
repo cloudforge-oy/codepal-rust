@@ -1,13 +1,22 @@
 # CodePal in Rust
 
-A native version of [CodePal](https://github.com/cloudforge-oy/codepal) 0.2.0: a desktop coding
+A native version of [CodePal](https://github.com/cloudforge-oy/codepal) 0.3.0: a desktop coding
 agent that talks to the cloudcode.one gateway, with a file explorer and an editor beside the
 chat. The window is drawn by [Rune](https://github.com/anomalyco/rune); there is no Electron,
 Node or pi.
 
-Built for and tested on Linux.
+Developed on Linux. The Windows and macOS builds come from GitHub Actions.
 
-## Run
+## Install
+
+`scripts/deb.sh` builds a package for Debian and Ubuntu, `scripts/windows.sh` an installer and a zip,
+`scripts/mac.sh` a disk image, each on its own system and into `dist/`. The *Build and release*
+workflow runs all three; a `v*` tag also makes a release. Nothing is signed, so Windows and macOS warn
+at the first start; on macOS allow it in System Settings, Privacy & Security. On Windows the agent's `bash` needs [Git for Windows](https://git-scm.com).
+
+The package is called `codepal-rust` and can be installed beside the Electron version.
+
+## Run from source
 
 ```bash
 cargo run --release                      # the last folder, or your home folder
@@ -26,21 +35,48 @@ portal is kept in the desktop's keyring; a pasted one lasts until CodePal closes
 | `CLOUDCODE_MODEL` | Start with this model. |
 | `CLOUDCODE_BASE_URL`, `CLOUDCODE_PORTAL_URL` | Another gateway or portal. |
 
-Settings, trusted folders and `mcp.json` are in `~/.config/codepal-rust`, apart from the
-Electron app's, so both can be installed.
+Settings, trusted folders, your skills and `mcp.json` are in `~/.config/codepal-rust` (`%APPDATA%` on
+Windows, `~/Library/Application Support` on macOS), apart from the Electron app's.
 
 ## What the agent may do
 
 `read` runs at once inside the open folder and asks for files outside it. `write`, `edit` and
 `bash` ask first, every time, until you choose "don't ask again" for that tool, which lasts for
 the conversation. MCP tools ask too, except those marked read-only by servers you added yourself.
-A folder's own MCP servers (`.pi/mcp.json`) start only after you trust the folder, and you are
-asked again when that file changes. Commands are not sandboxed, so read them before you approve.
+A folder's own MCP servers (`.pi/mcp.json`) and skills are used only after you trust the folder, and
+you are asked again when they change. Commands are not sandboxed, so read them before you approve.
+
+In the browser, commands that only look (snapshot, screenshot, console…) run at once; those that act
+ask, and "don't ask again" covers one command, such as `browser click`.
+
+## The browser
+
+The agent's `browser` tool drives your Chrome or Edge, in a window you can watch, with a temporary
+profile: your own cookies and logins are not in it. Without either browser CodePal offers to download
+Chrome for Testing. There is no Playwright and no Node; `src/browser` speaks Chrome's DevTools protocol
+itself. Only web pages can be opened, uploads come from the open folder, and downloads are blocked.
+
+The record button above the chat records what you do in that window and opens it as a Playwright test.
+Password fields are recorded as `process.env.TEST_PASSWORD`; look the code over for other secrets.
+
+On Windows Chrome is reached over a local port, which other programs on the computer could use too. On
+Linux a downloaded browser runs without Chrome's sandbox where the system does not allow one (Ubuntu).
+
+## Skills and codemode
+
+Skills are Markdown instructions the agent reads when they fit: `~/.agents/skills`, `skills` in
+CodePal's folder, and a trusted project's `.pi/skills` and `.agents/skills`. `/skill:name` uses one.
+
+With MCP servers connected, the agent calls their tools from short JavaScript programs (*codemode*)
+instead of having every tool described to it. The scripts run in a sandbox that reaches nothing but the
+tools, and each call asks like any other. `"exposure": "direct"` on a server in `mcp.json` turns that
+off for it; `"hidden"` hides it, and `toolExposure` sets it per tool.
 
 ## Differences from the Electron version
 
-- No pi, so no pi skills, extensions or codemode. The agent loop, retries and compaction are
-  written here (`src/agent`).
+- No pi, so no pi extensions. The agent loop, retries, compaction, skills and codemode are written
+  here.
+- No Playwright, so no commands beyond those the browser tool lists.
 - Tools run one at a time.
 - Images are sent as they are, up to 4.5 MB, and shown as a name instead of a thumbnail.
 - Files that are not UTF-8 are not opened.
@@ -56,10 +92,14 @@ CLOUDCODE_TOKEN=sk-... cargo run --example smoke   # a real conversation; uses c
 ```
 
 - `src/agent` — the session: gateway streaming, tools, approvals, compaction
+- `src/browser` — the browser tool: finding and starting Chrome, its protocol, snapshots, recording
+- `src/codemode`, `src/skills.rs` — scripts that call tools, and skills
 - `src/mcp` — `mcp.json` and the MCP client (stdio and streamable HTTP)
 - `src/ui` — the window; `demo.rs` holds the scenes that the screenshots show
-- `src/{catalog,portal,store,workspace}.rs` — models and balance, sign-in, saved state, files
-- `tests` — each part against a scripted gateway, and the whole window driven headless
+- `src/{catalog,portal,store,workspace,platform}.rs` — models and balance, sign-in, saved state,
+  files, and what differs between systems
+- `tests` — each part against a scripted gateway, the browser tool against the installed Chrome, and
+  the whole window driven headless
 
 ## Credits
 

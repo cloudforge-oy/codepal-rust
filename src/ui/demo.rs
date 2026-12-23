@@ -21,6 +21,12 @@ pub const SCENES: &[Scene] = &[
     ("diff", diff),
     ("mcp", mcp),
     ("mcp-form", mcp_form),
+    ("browser", browser),
+    ("recording", recording),
+    ("download", |s| {
+        main(s);
+        s.download = Some(channel().0);
+    }),
     ("connect", connect),
     ("confirm", |s| {
         main(s);
@@ -97,6 +103,51 @@ fn approval(s: &mut App) {
     s.chat.busy = true;
     s.chat.queued = 1;
     s.chat.status = "Working…".into();
+}
+
+const SNAPSHOT: &str = "### Page\n- Page URL: http://localhost:3000/\n- Page Title: Greeter\n### Snapshot\n```yaml\n- heading \"Hello, world!\" [level=1] [ref=e1]\n- textbox \"Your name\" [ref=e2]\n- button \"Greet\" [ref=e3]\n```";
+
+fn browser(s: &mut App) {
+    main(s);
+    s.chat.entries.clear();
+    user(s, "Try the greeter page with an empty name.", None);
+    let call = |command: &str, args: &[&str]| json!({"command": command, "args": args});
+    tool(
+        s,
+        "1",
+        "browser",
+        call("open", &["localhost:3000"]),
+        Some(("### Ran Playwright code\n```js\nawait page.goto('http://localhost:3000');\n```", false, 640, None)),
+    );
+    tool(s, "2", "browser", call("snapshot", &[]), Some((SNAPSHOT, false, 20, None)));
+    tool(
+        s,
+        "3",
+        "codemode",
+        json!({"code": "const docs = await tools.mcp__context7__search({ query: \"axum forms\" });\ntext(docs.length);"}),
+        Some(("Script completed\nWall time 0.4 seconds\nOutput:\n12", false, 400, None)),
+    );
+    tool(
+        s,
+        "4",
+        "browser",
+        call("click", &["e99"]),
+        Some(("### Error\nRef e99 not found in the current page snapshot. Try capturing new snapshot.", true, 3, None)),
+    );
+    if let Some(e) = s.chat.entries.get_mut(3) {
+        e.open = true;
+    }
+    s.chat.ask(&s.root, "browser fill".into(), call("fill", &["e2", "Ada"]), channel().0);
+    s.chat.busy = true;
+    s.chat.status = "Working…".into();
+}
+
+fn recording(s: &mut App) {
+    main(s);
+    s.chat.recording = super::chat::Recorder::On;
+    let code = "await page.goto('http://localhost:3000/');\nawait page.getByRole('textbox', { name: 'Your name' }).fill('Ada');\nawait page.getByRole('button', { name: 'Greet' }).click();";
+    let r = crate::browser::Recording { code: code.into(), url: Some("http://localhost:3000/".into()) };
+    s.editor.open_text("recording-1.spec.ts", crate::browser::test_file(&r, "2026-01-31"));
 }
 
 fn diff(s: &mut App) {

@@ -22,6 +22,7 @@ use serde_json::Value;
 
 use crate::agent::gateway::{Gateway, Key, normalize_base};
 use crate::agent::{Cancel, Config, Decision, Event, Host, Session};
+use crate::browser::{self, Recording};
 use crate::catalog::{self, Balance, Model};
 use crate::mcp::config::Live;
 use crate::store::{self, Saved};
@@ -41,6 +42,14 @@ pub enum Msg {
         folder: PathBuf,
         reply: Sender<bool>,
     },
+    /// There is no browser: may Chromium be downloaded?
+    Download {
+        conversation: u64,
+        reply: Sender<bool>,
+    },
+    /// The browser opened for recording, or why it did not.
+    Recording(u64, Result<(), String>),
+    Recorded(u64, Result<Recording, String>),
     Models(Vec<Model>),
     Balance(Balance),
     KeyLoaded(Option<String>),
@@ -100,6 +109,12 @@ impl Host for Bridge {
             answer(&rx, cancel).unwrap_or(false)
         })
     }
+
+    fn download_browser(&self, cancel: &Cancel) -> bool {
+        let (reply, rx) = channel();
+        self.port.send(Msg::Download { conversation: self.conversation, reply });
+        answer(&rx, cancel).unwrap_or(false)
+    }
 }
 
 /// A question that must be answered before something is lost.
@@ -124,6 +139,12 @@ pub struct App {
     pub mcp: mcp::Panel,
     pub confirm: Option<Confirm>,
     pub trust: Option<(PathBuf, Sender<bool>)>,
+    /// Asks whether to download Chromium.
+    pub download: Option<Sender<bool>>,
+    /// Whose `.agents/skills` apply.
+    pub home: PathBuf,
+    /// How to start the agent's browser, when not in the usual way.
+    pub browser: Option<browser::Options>,
     pub models: Vec<Model>,
     pub model_menu: rune_kit::SelectState,
     pub balance: Option<f64>,
@@ -154,6 +175,9 @@ impl App {
             mcp: mcp::Panel::default(),
             confirm: None,
             trust: None,
+            download: None,
+            home: crate::platform::home(),
+            browser: None,
             models: catalog::bundled(),
             model_menu: Default::default(),
             balance: None,
@@ -178,7 +202,7 @@ impl App {
     /// The open file or selection for the chat, unless it is one of CodePal's own files: mcp.json
     /// can hold keys, and may lie inside the folder when that is the home folder.
     pub fn context(&self) -> Option<editor::Context> {
-        let own = std::fs::canonicalize(&self.data).unwrap_or_else(|_| self.data.clone());
+        let own = crate::platform::canonicalize(&self.data).unwrap_or_else(|_| self.data.clone());
         let tab = self.editor.active()?;
         if tab.path.starts_with(&self.data) || tab.path.starts_with(own) { None } else { self.editor.context(&self.root) }
     }
@@ -246,6 +270,8 @@ impl App {
             let config = Config {
                 cwd: self.root.clone(),
                 mcp_config: self.mcp_file(),
+                home: self.home.clone(),
+                browser: Some(self.browser.clone().unwrap_or_else(|| browser::Options::new(&self.root, &self.data))),
                 gateway: Gateway::new(&normalize_base(&self.gateway), self.key.clone()),
                 models: self.models.clone(),
                 model: self.model().to_owned(),
@@ -271,6 +297,7 @@ impl App {
     pub fn new_conversation(&mut self, tx: &mut Tx) {
         self.conversation += 1;
         self.trust = None;
+        self.download = None;
         if let Some(s) = self.session.take() {
             std::thread::spawn(move || s.close()); // waits for its servers to exit
         }
@@ -279,6 +306,33 @@ impl App {
         self.mcp.live = None;
         self.mcp.changed = false;
         tx.focus_when_shown("composer", false);
+    }
+
+    /// Starts recording the user's own steps in the browser, or stops and shows them as code.
+    pub fn toggle_recording(&mut self) {
+        let starting = match self.chat.recording {
+            chat::Recorder::Off => true,
+            chat::Recorder::On => false,
+            chat::Recorder::Busy => return,
+        };
+        let Some(session) = self.session() else { return };
+        self.chat.recording = chat::Recorder::Busy;
+        let id = self.conversation;
+        self.background(move |_| {
+            Some(if starting { Msg::Recording(id, session.record_start()) } else { Msg::Recorded(id, session.record_stop()) })
+        });
+    }
+
+    fn recorded(&mut self, result: Result<Recording, String>) {
+        self.chat.recording = chat::Recorder::Off;
+        match result {
+            Ok(r) => {
+                self.chat.recordings += 1;
+                let title = format!("recording-{}.spec.ts", self.chat.recordings);
+                self.editor.open_text(&title, browser::test_file(&r, &crate::platform::today()));
+            }
+            Err(e) => self.chat.error(format!("Recording: {e}")),
+        }
     }
 
     // ------------------------------------------------------------ files
@@ -320,7 +374,7 @@ impl App {
     }
 
     fn open_folder(&mut self, dir: PathBuf, tx: &mut Tx) {
-        self.root = std::fs::canonicalize(&dir).unwrap_or(dir);
+        self.root = crate::platform::canonicalize(&dir).unwrap_or(dir);
         self.saved.workspace = Some(self.root.clone());
         self.persist();
         self.editor = editor::Editor::default();
@@ -377,8 +431,14 @@ impl App {
         }
     }
 
+    pub fn answer_download(&mut self, yes: bool) {
+        if let Some(reply) = self.download.take() {
+            let _ = reply.send(yes);
+        }
+    }
+
     fn modal_open(&self) -> bool {
-        self.confirm.is_some() || self.trust.is_some() || self.connect.open || self.mcp.open
+        self.confirm.is_some() || self.trust.is_some() || self.download.is_some() || self.connect.open || self.mcp.open
     }
 
     // ------------------------------------------------------------ messages
@@ -390,7 +450,23 @@ impl App {
                 self.chat.ask(&self.root, tool, input, reply);
             }
             Msg::Trust { conversation, folder, reply } if conversation == self.conversation => self.trust = Some((folder, reply)),
-            Msg::Agent(..) | Msg::Approval { .. } | Msg::Trust { .. } => {} // of a closed conversation
+            Msg::Download { conversation, reply } if conversation == self.conversation => self.download = Some(reply),
+            Msg::Recording(c, result) if c == self.conversation => match result {
+                Ok(()) => {
+                    self.chat.recording = chat::Recorder::On;
+                    self.chat.notice(
+                        "Recording: use the browser window (type an address, click, fill in). Press the record button again to stop."
+                            .into(),
+                    );
+                }
+                Err(e) => {
+                    self.chat.recording = chat::Recorder::Off;
+                    self.chat.error(format!("Recording: {e}"));
+                }
+            },
+            Msg::Recorded(c, result) if c == self.conversation => self.recorded(result),
+            // Of a closed conversation.
+            Msg::Agent(..) | Msg::Approval { .. } | Msg::Trust { .. } | Msg::Download { .. } | Msg::Recording(..) | Msg::Recorded(..) => {}
             Msg::Models(m) => {
                 self.models = m;
                 // A conversation may have begun with the bundled list, and must use what the picker shows.
@@ -465,7 +541,13 @@ impl App {
             Event::Usage { .. } => self.refresh_balance(),
             Event::Error(m) if chat::is_auth_error(m) => self.connect.rejected = self.connect.has_key,
             Event::McpChanged => self.mcp.live = self.session.as_ref().map(|s| s.mcp_status()),
-            Event::Settled { .. } => self.trust = None,
+            Event::Settled { .. } => {
+                self.trust = None;
+                // Recording may be what asks.
+                if self.chat.recording != chat::Recorder::Busy {
+                    self.download = None;
+                }
+            }
             _ => {}
         }
         self.chat.event(e);

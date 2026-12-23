@@ -1,0 +1,76 @@
+# Tests CodePal and builds its installers. Run by hand, or by pushing a v* tag, which also makes a
+# GitHub release. Nothing is signed.
+name: Build and release
+
+on:
+  workflow_dispatch:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # The oldest runner, so that the .deb also installs on older systems.
+          - { os: ubuntu-22.04, script: deb.sh, files: "dist/*.deb" }
+          - { os: windows-latest, script: windows.sh, files: "dist/CodePal-*" }
+          - { os: macos-14, script: mac.sh, files: "dist/*.dmg" }
+          - { os: macos-15-intel, script: mac.sh, files: "dist/*.dmg" }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      # rust-toolchain.toml says which Rust; rustup is on every runner.
+      - run: rustup show active-toolchain || rustup toolchain install
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ matrix.os }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+      # The browser tests use the Chrome that the runners have.
+      - run: cargo test --locked --no-fail-fast
+      - if: runner.os == 'Windows'
+        run: choco install nsis --no-progress -y
+      - run: scripts/${{ matrix.script }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.os }}
+          path: ${{ matrix.files }}
+          if-no-files-found: error
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Tag matches the version in Cargo.toml
+        run: |
+          version=$(scripts/version.sh)
+          if [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "::error::Tag $GITHUB_REF_NAME does not match version $version"
+            exit 1
+          fi
+      - uses: actions/download-artifact@v4
+        with:
+          path: assets
+          merge-multiple: true
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          files=(assets/*)
+          printf 'asset: %s\n' "${files[@]}"
+          if [ "${#files[@]}" -ne 5 ]; then echo "::error::expected 5 files, found ${#files[@]}"; exit 1; fi
+          gh release create "$GITHUB_REF_NAME" "${files[@]}" --title "CodePal Rust ${GITHUB_REF_NAME#v}" --generate-notes

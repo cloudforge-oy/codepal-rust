@@ -286,8 +286,42 @@ pub struct Server {
     pub project: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Exposure {
+    /// Declared to the model like a built-in tool.
+    Direct,
+    /// Only for codemode scripts, which find it by searching. The default: a server's many tools
+    /// then cost nothing until they are used.
+    Codemode,
+    Hidden,
+}
+
+impl Server {
+    /// `toolExposure` (by name, or a pattern with `*`) over `exposure`.
+    pub fn exposure(&self, tool: &str) -> Exposure {
+        let overrides = self.entry["toolExposure"].as_object();
+        let pattern = || overrides?.iter().find(|(k, _)| k.contains('*') && matches(k, tool)).map(|(_, v)| v);
+        let value = overrides.and_then(|o| o.get(tool)).or_else(pattern).unwrap_or(&self.entry["exposure"]);
+        match value.as_str() {
+            Some("direct") => Exposure::Direct,
+            Some("hidden") => Exposure::Hidden,
+            _ => Exposure::Codemode,
+        }
+    }
+}
+
+/// `*` stands for any characters.
+fn matches(pattern: &str, name: &str) -> bool {
+    match pattern.split_once('*') {
+        None => pattern == name,
+        Some((start, rest)) => {
+            name.strip_prefix(start).is_some_and(|n| (0..=n.len()).filter(|&i| n.is_char_boundary(i)).any(|i| matches(rest, &n[i..])))
+        }
+    }
+}
+
 /// The user's servers and, for a trusted folder, those of its `.pi/mcp.json`. A project entry
-/// without a command or URL only overrides "enabled"; one with them replaces the user's server.
+/// without a command or URL only overrides "enabled" and how tools are exposed; one with them replaces the user's server.
 pub fn session_servers(own: &Path, project: Option<&Path>) -> (Vec<Server>, Vec<String>) {
     let mut errors = Vec::new();
     let mut read_file = |path: &Path| {
@@ -301,8 +335,10 @@ pub fn session_servers(own: &Path, project: Option<&Path>) -> (Vec<Server>, Vec<
         match (out.iter_mut().find(|s| s.name == name), defines) {
             (Some(s), true) => *s = Server { name, entry, project: true },
             (Some(s), false) => {
-                if let (Some(on), Some(o)) = (entry.get("enabled"), s.entry.as_object_mut()) {
-                    o.insert("enabled".into(), on.clone());
+                for k in ["enabled", "exposure", "toolExposure"] {
+                    if let (Some(v), Some(o)) = (entry.get(k), s.entry.as_object_mut()) {
+                        o.insert(k.into(), v.clone());
+                    }
                 }
             }
             (None, true) => out.push(Server { name, entry, project: true }),

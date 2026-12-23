@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 
 fn server(state: &Path, name: &str) -> Value {
     let exe = std::env::current_exe().unwrap();
-    let command = exe.ancestors().nth(2).unwrap().join("examples/echo_mcp");
+    let command = exe.ancestors().nth(2).unwrap().join("examples/echo_mcp").with_extension(std::env::consts::EXE_EXTENSION);
     assert!(command.exists(), "{} is built by `cargo test`", command.display());
     json!({ "command": command, "env": { "ECHO_MCP_LOG": state.join(format!("{name}.log")), "ECHO_MCP_PID": state.join(format!("{name}.pid")) } })
 }
@@ -27,8 +27,17 @@ fn write(path: PathBuf, servers: Value) -> PathBuf {
 
 fn gone(pid_file: &Path) -> bool {
     let pid = std::fs::read_to_string(pid_file).unwrap();
+    let pid = pid.trim();
+    let running = || {
+        if cfg!(windows) {
+            let out = std::process::Command::new("tasklist").args(["/NH", "/FI", &format!("PID eq {pid}")]).output().unwrap();
+            String::from_utf8_lossy(&out.stdout).contains(pid)
+        } else {
+            std::process::Command::new("kill").args(["-0", pid]).stderr(std::process::Stdio::null()).status().unwrap().success()
+        }
+    };
     let until = Instant::now() + Duration::from_secs(3);
-    while Path::new("/proc").join(pid.trim()).exists() {
+    while running() {
         if Instant::now() > until {
             return false;
         }
@@ -101,6 +110,51 @@ fn a_trusted_projects_servers_always_ask() {
     assert!(!state.join("own.pid").exists() && !state.join("extra.pid").exists());
     s.close();
     assert!(gone(&state.join("proj.pid")) && gone(&state.join("echo.pid")));
+}
+
+/// By default only scripts reach a server's tools; each of their calls still asks.
+#[test]
+fn scripts_call_servers_through_the_gate() {
+    let dir = tempfile::tempdir().unwrap();
+    let (cwd, state) = (dir.path().join("project"), dir.path());
+    std::fs::create_dir(&cwd).unwrap();
+    let mut direct = server(state, "direct");
+    direct["exposure"] = "direct".into();
+    direct["toolExposure"] = json!({ "peek": "hidden" });
+    let mut echo = server(state, "echo");
+    echo["description"] = "Repeats what it hears".into();
+    let own = write(dir.path().join("mcp.json"), json!({ "echo": echo, "direct": direct }));
+    let code = "const [a, b] = await Promise.all([tools.mcp__echo__echo({text: 'one'}), tools.mcp__echo__peek({})]);
+text(a); text(b);
+try { await tools.mcp__echo__echo({text: 'blocked'}) } catch (e) { text('refused: ' + e.message) }
+await tools.write({path: 'made.txt', content: 'by a script'});
+text((await tools.bash({command: 'cat made.txt; exit 3'})).exit_code)";
+    let gateway = MockGateway::new(vec![calls(&[("codemode", json!({ "code": code }))]), text("done")]);
+    let host = Arc::new(Recorder::default());
+    let s = session(&gateway, &cwd, own, &host, 200_000);
+    s.send("Go.".into(), vec![], WhileBusy::Steer);
+    host.settled(1);
+
+    let request = &gateway.bodies()[0];
+    let names: Vec<&str> = request["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
+    assert_eq!(names, ["read", "bash", "edit", "write", "mcp__direct__echo", "codemode"]);
+    let system = request["system"].to_string();
+    assert!(system.contains("mcp__echo (codemode): Repeats what it hears"), "{system}");
+    let ends = host.ends();
+    let (name, failed, output) = ends.last().unwrap();
+    assert_eq!((name.as_str(), *failed), ("codemode", false), "{output}");
+    for part in ["echo: one", "peek ok", "refused: Denied by test", "3"] {
+        assert!(output.contains(part), "no {part} in {output}");
+    }
+    let asked = |tool| host.asked(tool);
+    assert_eq!((asked("codemode"), asked("mcp__echo__echo"), asked("mcp__echo__peek"), asked("write"), asked("bash")), (0, 2, 0, 1, 1));
+    // The file a script writes shows up in the chat and the editor like any other.
+    let write = host.events.lock().unwrap().iter().any(|e| matches!(e, Event::ToolEnd { name, file: Some(_), .. } if name == "write"));
+    assert!(write);
+    assert!(ends.iter().any(|e| e.0 == "bash"), "a script's commands are shown");
+    let log = std::fs::read_to_string(state.join("echo.log")).unwrap();
+    assert!(log.contains("one") && !log.contains("blocked"));
+    s.close();
 }
 
 /// Streamable HTTP, from a server that insists on the session id and on the handshake's order.

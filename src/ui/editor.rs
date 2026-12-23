@@ -31,6 +31,8 @@ pub enum Kind {
         deleted: bool,
     },
     Diff(Box<DiffState>),
+    /// Text that is in no file: a recording. It can be read and copied, not edited.
+    Text(TextEdit),
 }
 
 pub struct Tab {
@@ -182,6 +184,13 @@ impl Editor {
         Ok(())
     }
 
+    pub fn open_text(&mut self, title: &str, text: String) {
+        let mut edit = TextEdit::new(text);
+        edit.set_caret(0);
+        let id = self.push(Path::new(""), Path::new(title), title.into(), Kind::Text(edit));
+        self.active = Some(id);
+    }
+
     pub fn open_diff(&mut self, root: &Path, path: &Path, before: &str, after: &str, note: &str) {
         let shown = workspace::relative(root, path);
         let state = DiffState::new(vec![FileDiff::from_texts(shown, before, after)]);
@@ -194,7 +203,7 @@ impl Editor {
     pub fn text_of(&self, path: &Path) -> Option<&str> {
         self.tabs.iter().filter(|t| t.path == path).find_map(|t| match &t.kind {
             Kind::File { edit, .. } => Some(edit.text.as_str()),
-            Kind::Diff(_) => None,
+            _ => None,
         })
     }
 
@@ -275,15 +284,18 @@ impl Editor {
 
     pub fn context(&self, root: &Path) -> Option<Context> {
         let tab = self.active().filter(|t| !t.private)?;
-        let Kind::File { edit, .. } = &tab.kind else { return None };
-        let file = workspace::relative(root, &tab.path);
+        let (edit, file) = match &tab.kind {
+            Kind::File { edit, .. } => (edit, workspace::relative(root, &tab.path)),
+            Kind::Text(edit) => (edit, format!("{} (not saved)", tab.title)),
+            Kind::Diff(_) => return None,
+        };
         let (a, b) = edit.range();
         let selection = (a != b).then(|| {
             // A selection that ends at a line's start does not include that line.
             let last = if edit.text[a..b].ends_with('\n') { b - 1 } else { b };
             (line_col(&edit.text, a).0, line_col(&edit.text, last).0, edit.text[a..b].to_owned())
         });
-        let language = lang_for_path(&file).unwrap_or("");
+        let language = lang_for_path(&tab.path.to_string_lossy()).unwrap_or("");
         Some(Context { file, selection, language })
     }
 
@@ -292,7 +304,7 @@ impl Editor {
         let tab = self.active()?;
         let lang = lang_for_path(&tab.path.to_string_lossy()).unwrap_or("plain text");
         match &tab.kind {
-            Kind::File { edit, .. } => {
+            Kind::File { edit, .. } | Kind::Text(edit) => {
                 let (line, col) = line_col(&edit.text, edit.focus);
                 Some((format!("Ln {line}, Col {col}"), lang))
             }
@@ -313,7 +325,7 @@ fn line_col(text: &str, at: usize) -> (usize, usize) {
 
 fn edit_of(s: &mut App) -> Option<&mut TextEdit> {
     match &mut s.editor.active_mut()?.kind {
-        Kind::File { edit, .. } => Some(edit),
+        Kind::File { edit, .. } | Kind::Text(edit) => Some(edit),
         Kind::Diff(_) => None,
     }
 }
@@ -323,7 +335,7 @@ fn tab(k: &Kit, t: &Tab, active: bool) -> El {
     let id = t.id;
     let (dirty, deleted) = match &t.kind {
         Kind::File { dirty, deleted, .. } => (*dirty, *deleted),
-        Kind::Diff(_) => (false, false),
+        _ => (false, false),
     };
     let color = if active { k.c.text_base } else { k.c.text_muted };
     let mut label = text(t.title.clone()).font(TextStyle::new(12.5, 400.0)).color(color).truncate();
@@ -332,7 +344,8 @@ fn tab(k: &Kit, t: &Tab, active: bool) -> El {
     }
     let mut body = row().h_full().max_w(220.0).pl(12.0).pr(6.0).gap(6.0).items_center();
     if !t.is_file() {
-        body = body.child(icon(&theme::DIFF, 12.0).color(theme::brand(k)));
+        let mark = if matches!(t.kind, Kind::Diff(_)) { &theme::DIFF } else { &theme::RECORD };
+        body = body.child(icon(mark, 12.0).color(theme::brand(k)));
     }
     let close = row()
         .key("close")
@@ -351,7 +364,7 @@ fn tab(k: &Kit, t: &Tab, active: bool) -> El {
         .role("tab")
         .label(t.title.clone())
         .h_full()
-        .help(t.path.display().to_string())
+        .help(if matches!(t.kind, Kind::Text(_)) { format!("{} (not saved)", t.title) } else { t.path.display().to_string() })
         .child(bar)
         .child(body.grow(1.0).child(label).child(close))
         .on_press(move |s: &mut App, tx: &mut rune::Tx| {
@@ -431,7 +444,7 @@ fn empty(k: &Kit) -> El {
 fn diff_of(s: &App) -> Option<&DiffState> {
     match &s.editor.active()?.kind {
         Kind::Diff(d) => Some(d),
-        Kind::File { .. } => None,
+        _ => None,
     }
 }
 
@@ -447,7 +460,7 @@ pub fn view(s: &App, k: &Kit) -> El {
         pane = pane.child(n);
     }
     match &active.kind {
-        Kind::File { edit, .. } => {
+        Kind::File { edit, .. } | Kind::Text(edit) => {
             // The gutter takes this layer; like Monaco's, it should match the page.
             let mut flat = k.clone();
             flat.c.layer_01 = k.c.bg_base;
@@ -455,6 +468,7 @@ pub fn view(s: &App, k: &Kit) -> El {
                 .label(active.title.clone())
                 .language_opt(lang_for_path(&active.path.to_string_lossy()).map(str::to_owned))
                 .on_edit_opt(edit_of)
+                .read_only(!active.is_file())
                 .on_change(|s: &mut App, _| {
                     if let Some(Tab { kind: Kind::File { edit, saved, dirty, .. }, .. }) = s.editor.active_mut() {
                         *dirty = edit.text != *saved;
@@ -501,7 +515,7 @@ mod tests {
                 *dirty = true;
                 edit
             }
-            Kind::Diff(_) => panic!(),
+            _ => panic!(),
         }
     }
 

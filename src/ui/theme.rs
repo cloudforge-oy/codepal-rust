@@ -35,6 +35,8 @@ icons! {
     IMAGE = "image" r#"<rect width="18" height="18" x="3" y="3" rx="2" ry="2"/><circle cx="9" cy="9" r="2"/><path d="m21 15-3.086-3.086a2 2 0 0 0-2.828 0L6 21"/>"#;
     SEND = "send" r#"<path d="m5 12 7-7 7 7"/><path d="M12 19V5"/>"#;
     CODE = "code" r#"<path d="m16 18 6-6-6-6"/><path d="m8 6-6 6 6 6"/>"#;
+    RECORD = "record" r#"<circle cx="12" cy="12" r="10"/><circle cx="12" cy="12" r="3.5" fill="currentColor"/>"#;
+    STOP = "stop" r#"<circle cx="12" cy="12" r="10"/><rect x="9" y="9" width="6" height="6" rx="1" fill="currentColor"/>"#;
     WARNING = "warning" r#"<path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3"/><path d="M12 9v4"/><path d="M12 17h.01"/>"#;
     DIFF = "diff" r#"<path d="M8 3 4 7l4 4"/><path d="M4 7h16"/><path d="m16 21 4-4-4-4"/><path d="M20 17H4"/>"#;
 }

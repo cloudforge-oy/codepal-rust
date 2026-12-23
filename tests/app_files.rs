@@ -107,8 +107,8 @@ fn mcp_add_edit_rename_toggle_remove() {
     config::remove_server(&file, "docs2").unwrap();
     assert!(config::remove_server(&file, "docs2").is_err());
     // The file can hold keys.
-    use std::os::unix::fs::PermissionsExt;
-    assert_eq!(fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600);
+    #[cfg(unix)]
+    assert_eq!(std::os::unix::fs::PermissionsExt::mode(&fs::metadata(&file).unwrap().permissions()) & 0o777, 0o600);
 }
 
 #[test]
@@ -197,6 +197,28 @@ fn state_and_trust_survive() {
     assert_eq!(store::trusted(dir.path(), &project), Some(true));
     std::fs::write(project.join(".pi/mcp.json"), "{ }").unwrap();
     assert_eq!(store::trusted(dir.path(), &project), None, "a changed server list asks again");
+    let skill = project.join(".pi/skills/deploy");
+    std::fs::create_dir_all(&skill).unwrap();
+    std::fs::write(skill.join("SKILL.md"), "---\nname: deploy\ndescription: d\n---\n").unwrap();
+    std::fs::write(skill.join("run.sh"), "echo one").unwrap();
+    store::remember_trust(dir.path(), &project, true);
+    assert_eq!(store::trusted(dir.path(), &project), Some(true));
+    std::fs::write(skill.join("run.sh"), "echo two").unwrap();
+    assert_eq!(store::trusted(dir.path(), &project), None, "so does a changed script of a skill");
+    #[cfg(unix)]
+    {
+        std::fs::create_dir(project.join("shared")).unwrap();
+        std::fs::write(project.join("shared/a.sh"), "one").unwrap();
+        std::os::unix::fs::symlink("../../../shared", skill.join("scripts")).unwrap();
+        std::os::unix::fs::symlink("..", skill.join("up")).unwrap();
+        store::remember_trust(dir.path(), &project, true);
+        assert_eq!(store::trusted(dir.path(), &project), Some(true));
+        std::fs::write(project.join("shared/a.sh"), "two").unwrap();
+        assert_eq!(store::trusted(dir.path(), &project), None, "and one behind a link");
+        std::os::unix::fs::symlink("/usr", skill.join("disk")).unwrap();
+        store::remember_trust(dir.path(), &project, true);
+        assert_eq!(store::trusted(dir.path(), &project), None, "too much to check: asks every time");
+    }
 }
 
 /// Plays the browser and the portal.

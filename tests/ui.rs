@@ -22,6 +22,7 @@ fn window(answers: Vec<Answer>) -> Window {
     let mut app = App::new(dir.path().join(".data"), Some(dir.path().to_owned()), false);
     app.gateway = gateway.base.clone();
     app.portal = "http://127.0.0.1:9".into(); // nothing listens: no balance, no real network
+    app.home = dir.path().join(".home");
     app.set_key(Some("sk-test".into()));
     let mut rt = Runtime::new(app, view::view, (1280.0, 800.0), Env::new(false, 1.0));
     rt.frame(0.016);
@@ -175,4 +176,50 @@ fn codepals_own_files_are_never_context() {
     let file = std::fs::canonicalize(file).unwrap();
     w.rt.update(|s, tx| s.open_file(&file, None, tx));
     assert!(w.rt.state.editor.active().is_some() && w.rt.state.context().is_none());
+}
+
+#[test]
+fn a_recording_opens_as_a_tab_that_can_go_along() {
+    let mut w = window(vec![]);
+    let root = w.rt.state.root.clone();
+    let mut options = codepal::browser::Options::new(&root, &w.rt.state.data);
+    options.headed = false;
+    w.rt.state.browser = Some(options);
+    w.rt.frame(0.016);
+    w.press("Record your clicks in the browser as Playwright code");
+    w.wait("the browser", |s| s.chat.recording == ui::chat::Recorder::On);
+    w.press("Stop recording");
+    w.wait("the recording", |s| s.chat.recording == ui::chat::Recorder::Off);
+    let tab = w.rt.state.editor.active().expect("a tab with the recording");
+    assert_eq!(tab.title, "recording-1.spec.ts");
+    let ui::editor::Kind::Text(edit) = &tab.kind else { panic!("not a text tab") };
+    assert!(edit.text.starts_with("import { test, expect } from \"@playwright/test\";"), "{}", edit.text);
+    let context = w.rt.state.context().unwrap();
+    assert_eq!(context.file, "recording-1.spec.ts (not saved)");
+    // Neither typing nor saving changes anything.
+    let before = edit.text.clone();
+    w.rt.click(ui::editor::KEY);
+    w.rt.frame(0.016);
+    w.rt.paste("zzz");
+    w.rt.frame(0.016);
+    w.rt.update(|s, tx| assert!(ui::on_key(s, &KeyEvent::from(Key::Command('s')), tx)));
+    let ui::editor::Kind::Text(edit) = &w.rt.state.editor.active().unwrap().kind else { panic!() };
+    assert_eq!(edit.text, before);
+    assert!(!w.rt.state.editor.any_dirty() && w.file("recording-1.spec.ts").is_none());
+    w.press("New conversation");
+}
+
+#[test]
+fn without_a_browser_the_download_is_a_question() {
+    let mut w = window(vec![calls(&[("browser", json!({"command": "open", "args": ["example.com"]}))]), text("ok")]);
+    let mut options = codepal::browser::Options::new(&w.rt.state.root, &w.rt.state.data);
+    options.programs = Some(vec![]);
+    w.rt.state.browser = Some(options);
+    w.send("Open it.");
+    w.wait("a card", |s| s.chat.entries.len() > 1);
+    w.press("Yes");
+    w.wait("the question", |s| s.download.is_some());
+    w.press("Not now");
+    w.wait("the end", |s| !s.chat.busy);
+    assert!(w.rt.state.download.is_none());
 }

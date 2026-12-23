@@ -15,6 +15,7 @@ use super::theme::{self, chip, icon_button, mono};
 use crate::agent::gateway::Usage;
 use crate::agent::{Decision, Event, FileChange, WhileBusy, edit, tools};
 use crate::workspace;
+use crate::{browser, codemode};
 
 #[derive(Debug, Clone, Copy, PartialEq, Hash)]
 pub enum ToolState {
@@ -75,6 +76,16 @@ pub struct Image {
     pub base64: String,
 }
 
+/// Recording the user's own steps in the browser.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub enum Recorder {
+    #[default]
+    Off,
+    /// Opening the browser, or fetching the steps.
+    Busy,
+    On,
+}
+
 pub struct Chat {
     pub entries: Vec<Entry>,
     /// Counts conversations, to tell their blocks apart.
@@ -90,6 +101,9 @@ pub struct Chat {
     pub queued: usize,
     pub usage: Usage,
     pub cost: f64,
+    pub recording: Recorder,
+    /// How many recordings have been opened; numbers their tabs.
+    pub recordings: usize,
 }
 
 impl Default for Chat {
@@ -106,6 +120,8 @@ impl Default for Chat {
             queued: 0,
             usage: Usage::default(),
             cost: 0.0,
+            recording: Recorder::Off,
+            recordings: 0,
         }
     }
 }
@@ -145,7 +161,31 @@ fn pretty(v: &Value) -> String {
     serde_json::to_string_pretty(v).unwrap_or_default()
 }
 
+/// The arguments of a browser command.
+fn browser_args(input: &Value) -> Vec<String> {
+    let plain = |v: &Value| v.as_str().map_or_else(|| v.to_string(), str::to_owned);
+    match &input["args"] {
+        Value::Null => Vec::new(),
+        Value::Array(items) => items.iter().map(plain).collect(),
+        v => vec![plain(v)],
+    }
+}
+
+/// The first lines of a result without Markdown's marks, for a card's one line.
+fn preview(text: &str) -> String {
+    let lines = text.lines().take(40).filter(|l| !l.starts_with("```") && !l.starts_with("### "));
+    let plain = lines.map(|l| l.trim_start().trim_start_matches("- "));
+    one_line(&plain.collect::<Vec<_>>().join("\n"), 130)
+}
+
 fn summary(root: &Path, name: &str, args: &Value) -> String {
+    if name == browser::NAME {
+        let command = args["command"].as_str().unwrap_or("").to_owned();
+        return one_line(&std::iter::once(command).chain(browser_args(args)).collect::<Vec<_>>().join(" "), 200);
+    }
+    if let (codemode::NAME, Some(code)) = (name, args["code"].as_str()) {
+        return one_line(code, 200);
+    }
     if name == "bash" {
         return one_line(args["command"].as_str().unwrap_or(""), 200);
     }
@@ -170,7 +210,7 @@ impl Chat {
     pub fn reset(&mut self) {
         // The model and what is being typed outlive a conversation.
         let composer = std::mem::take(&mut self.composer);
-        *self = Chat { epoch: self.epoch + 1, composer, ..Default::default() };
+        *self = Chat { epoch: self.epoch + 1, composer, recordings: self.recordings, ..Default::default() };
     }
 
     fn push(&mut self, block: Block) {
@@ -293,7 +333,11 @@ impl Chat {
     pub fn tool_started(&mut self, root: &Path, id: String, name: String, args: &Value) {
         let card = ToolCard {
             summary: summary(root, &name, args),
-            input: clip(&args.as_str().map_or_else(|| pretty(args), str::to_owned), 20_000),
+            input: match (name.as_str(), args["code"].as_str(), args.as_str()) {
+                (codemode::NAME, Some(code), _) => clip(code, 20_000),
+                (_, _, Some(raw)) => clip(raw, 20_000),
+                _ => clip(&pretty(args), 20_000),
+            },
             id,
             name,
             output: String::new(),
@@ -324,6 +368,11 @@ impl Chat {
             }
             ("read", _) => ("read wants to open a file outside this folder:".into(), input["path"].as_str().unwrap_or("").to_owned()),
             ("bash", _) => ("bash wants to run:".into(), input["command"].as_str().map_or_else(|| pretty(&input), str::to_owned)),
+            _ if input["command"].is_string() && tool.starts_with("browser ") => {
+                let args = browser_args(&input);
+                let what = format!("The browser wants to {}:", input["command"].as_str().unwrap_or(""));
+                (what, if args.is_empty() { "(no arguments)".into() } else { args.join("\n") })
+            }
             _ => (format!("{tool} wants to run:"), pretty(&input)),
         };
         let body = if body.is_empty() { "(empty)".into() } else { body };
@@ -477,8 +526,10 @@ fn tool_card(k: &Kit, i: usize, c: &ToolCard, open: bool) -> El {
         let last = c.output.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("");
         let shown = match c.state {
             ToolState::Running => one_line(last, 140),
+            ToolState::Failed if c.name == browser::NAME => format!("Error: {}", preview(&c.output)),
             ToolState::Failed => format!("Error: {}", one_line(&c.output, 130)),
             ToolState::Done if c.output.trim().is_empty() => "done".into(),
+            ToolState::Done if c.name == browser::NAME => preview(&c.output),
             ToolState::Done => one_line(&c.output, 130),
         };
         let mono = |t: String| text(t).font(mono(12.0)).color(k.c.text_muted);
@@ -744,8 +795,28 @@ fn composer(s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
 
 pub fn view(s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
     let c = &s.chat;
-    let head = theme::pane_header(k, "CHAT", Some("agent"))
-        .child(icon_button(k, &theme::PLUS, "New conversation", |s, tx| s.new_conversation(tx)));
+    let record = match c.recording {
+        Recorder::Busy => row().size(24.0, 24.0).center().child(Spinner::new().size(12.0).color(theme::brand(k)).build(k)),
+        Recorder::On => row()
+            .key("record")
+            .role("button")
+            .label("Stop recording")
+            .help("Stop recording")
+            .size(24.0, 24.0)
+            .radius(6.0)
+            .center()
+            .focusable(true)
+            .hover_fill(k.c.layer_02)
+            .child(icon(&theme::STOP, 15.0).color(k.c.danger.icon))
+            .on_press(|s: &mut App| s.toggle_recording()),
+        Recorder::Off => {
+            icon_button(k, &theme::RECORD, "Record your clicks in the browser as Playwright code", |s, _| s.toggle_recording())
+        }
+    };
+    let head =
+        theme::pane_header(k, "CHAT", Some("agent"))
+            .child(record)
+            .child(icon_button(k, &theme::PLUS, "New conversation", |s, tx| s.new_conversation(tx)));
     let list = if c.entries.is_empty() {
         let hint = |t: String, f| text(t).font(f).color(k.c.text_muted).wrap_anywhere();
         col()

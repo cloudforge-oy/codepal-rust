@@ -2,8 +2,7 @@
 //! texts follow pi's (MIT), which the gateway's models are used to.
 
 use std::fs;
-use std::io::{ErrorKind, Read, Write};
-use std::os::unix::process::{CommandExt, ExitStatusExt};
+use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc::{self, RecvTimeoutError};
@@ -15,6 +14,7 @@ use serde_json::{Value, json};
 use super::cancel::Cancel;
 use super::edit::{self, Edit};
 use super::truncate::{self, Limit, MAX_BYTES, format_size};
+use crate::platform;
 
 pub(crate) const MAX_IMAGE_BYTES: usize = 4_500_000;
 const UPDATE_EVERY: Duration = Duration::from_millis(100);
@@ -33,6 +33,8 @@ pub struct ToolOutput {
     pub is_error: bool,
     /// First changed line of an edited file, 1-based.
     pub line: Option<usize>,
+    /// What a codemode script gets, where that is more than the text.
+    pub value: Option<Value>,
 }
 
 impl ToolOutput {
@@ -108,11 +110,10 @@ pub fn normalize(path: &Path) -> PathBuf {
 pub fn resolve(cwd: &Path, path: &str) -> PathBuf {
     let p = path.trim();
     let p = p.strip_prefix('@').unwrap_or(p);
-    let home = || std::env::home_dir().unwrap_or_else(|| PathBuf::from("/"));
     let abs = if p == "~" {
-        home()
+        platform::home()
     } else if let Some(rest) = p.strip_prefix("~/") {
-        home().join(rest)
+        platform::home().join(rest)
     } else {
         cwd.join(p)
     };
@@ -163,7 +164,7 @@ pub(crate) fn image_mime(bytes: &[u8]) -> Option<&'static str> {
 /// Opening a named pipe or a device could wait forever, and nothing could cancel it.
 fn regular(abs: &Path, path: &str) -> Result<(), String> {
     // /proc/self is CodePal itself, whose environment can hold the gateway key.
-    if fs::canonicalize(abs).is_ok_and(|p| p.starts_with("/proc") || p.starts_with("/sys")) {
+    if platform::canonicalize(abs).is_ok_and(|p| p.starts_with("/proc") || p.starts_with("/sys")) {
         return Err(format!("{path} is a system file; it can't be used here."));
     }
     match fs::metadata(abs) {
@@ -254,11 +255,6 @@ fn edit_file(input: &Value, cwd: &Path) -> Result<ToolOutput, String> {
     })
 }
 
-/// SIGKILLs a process group. `kill` is POSIX, and the crate forbids unsafe code.
-pub(crate) fn signal_group(pid: u32, signal: &str) {
-    let _ = Command::new("kill").args([signal, "--", &format!("-{pid}")]).stdout(Stdio::null()).stderr(Stdio::null()).status();
-}
-
 fn bash(input: &Value, cwd: &Path, cancel: &Cancel, on_update: &mut dyn FnMut(&str)) -> Result<ToolOutput, String> {
     let command = arg(input, "command")?;
     let timeout = match input.get("timeout").filter(|t| !t.is_null()) {
@@ -273,7 +269,7 @@ fn bash(input: &Value, cwd: &Path, cancel: &Cancel, on_update: &mut dyn FnMut(&s
     }
     // One pipe for both streams keeps their order.
     let (mut reader, writer) = std::io::pipe().map_err(|e| e.to_string())?;
-    let mut child = Command::new("bash")
+    let mut child = platform::own_tree(&mut Command::new(platform::bash()?))
         .arg("-c")
         .arg(command)
         .current_dir(cwd)
@@ -281,7 +277,6 @@ fn bash(input: &Value, cwd: &Path, cancel: &Cancel, on_update: &mut dyn FnMut(&s
         .stdin(Stdio::null())
         .stdout(writer.try_clone().map_err(|e| e.to_string())?)
         .stderr(writer)
-        .process_group(0)
         .spawn()
         .map_err(|e| format!("Could not start bash: {e}"))?;
     let pid = child.id();
@@ -322,7 +317,7 @@ fn bash(input: &Value, cwd: &Path, cancel: &Cancel, on_update: &mut dyn FnMut(&s
         if exited.is_none()
             && let Some(status) = child.try_wait().map_err(|e| e.to_string())?
         {
-            exited = Some(status.code().unwrap_or_else(|| 128 + status.signal().unwrap_or(0)));
+            exited = Some(platform::exit_code(status));
             (quiet_since, exited_at) = (Instant::now(), Instant::now());
         }
         if let Some(code) = exited
@@ -338,7 +333,7 @@ fn bash(input: &Value, cwd: &Path, cancel: &Cancel, on_update: &mut dyn FnMut(&s
             None
         };
         if let Some(end) = end {
-            signal_group(pid, "-KILL");
+            platform::kill_tree(pid, true);
             let _ = child.wait();
             while let Ok(chunk) = rx.recv_timeout(Duration::from_millis(20)) {
                 out.push(&chunk);
@@ -352,15 +347,25 @@ fn bash(input: &Value, cwd: &Path, cancel: &Cancel, on_update: &mut dyn FnMut(&s
         }
     };
 
+    let (output, truncated) = out.for_script();
+    let mut value = json!({ "output": output, "truncated": truncated, "wall_time_seconds": started.elapsed().as_secs_f64() });
+    if let (true, Some((_, path))) = (truncated, &out.file) {
+        value["full_output_path"] = path.display().to_string().into();
+    }
+    if let End::Exit(code) = end {
+        value["exit_code"] = code.into();
+    }
     let text = out.finish();
     let with = |status: String| if text.is_empty() { status } else { format!("{text}\n\n{status}") };
-    Ok(match end {
+    let mut result = match end {
         End::Exit(0) if text.is_empty() => ToolOutput::ok("(no output)"),
         End::Exit(0) => ToolOutput::ok(text),
         End::Exit(code) => ToolOutput::err(with(format!("Command exited with code {code}"))),
         End::Aborted => ToolOutput::err(with("Command aborted".into())),
         End::TimedOut => ToolOutput::err(with(format!("Command timed out after {} seconds", timeout.unwrap_or_default()))),
-    })
+    };
+    result.value = matches!(end, End::Exit(_)).then_some(value);
+    Ok(result)
 }
 
 /// Command output: the tail in memory, everything in a temp file once it outgrows the limits.
@@ -382,7 +387,7 @@ impl OutputBuffer {
         self.tail.extend_from_slice(chunk);
         let over = self.tail.len() > MAX_BYTES || self.tail.iter().filter(|&&b| b == b'\n').count() > truncate::MAX_LINES;
         if self.file.is_none() && over {
-            self.file = Self::create_file();
+            self.file = platform::temp_file("codepal-bash", "log").ok();
             if let Some((f, _)) = &mut self.file {
                 let _ = f.write_all(&self.tail);
             }
@@ -398,15 +403,25 @@ impl OutputBuffer {
         }
     }
 
-    /// A new file only this user can read; `create_new` refuses a planted path.
-    fn create_file() -> Option<(fs::File, PathBuf)> {
-        use std::os::unix::fs::OpenOptionsExt;
-        let mut id = [0u8; 8];
-        getrandom::fill(&mut id).ok()?;
-        let name: String = id.iter().map(|b| format!("{b:02x}")).collect();
-        let path = std::env::temp_dir().join(format!("codepal-bash-{name}.log"));
-        let file = fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path).ok()?;
-        Some((file, path))
+    /// All output up to 1 MiB, or its first and last halves; and whether something is missing.
+    fn for_script(&self) -> (String, bool) {
+        const HALF: u64 = 512 * 1024;
+        let whole = || (String::from_utf8_lossy(&self.tail).into_owned(), self.dropped_lines > 0);
+        let Some((_, path)) = &self.file else { return whole() };
+        let part = |from: u64, limit: u64| -> std::io::Result<Vec<u8>> {
+            let mut file = fs::File::open(path)?;
+            file.seek(SeekFrom::Start(from))?;
+            let mut bytes = Vec::new();
+            file.take(limit).read_to_end(&mut bytes)?;
+            Ok(bytes)
+        };
+        let Ok(size) = fs::metadata(path).map(|m| m.len()) else { return whole() };
+        if size <= 2 * HALF {
+            return part(0, 2 * HALF).map_or_else(|_| whole(), |b| (String::from_utf8_lossy(&b).into_owned(), false));
+        }
+        let (Ok(head), Ok(tail)) = (part(0, HALF), part(size - HALF, HALF)) else { return whole() };
+        let (head, tail) = (String::from_utf8_lossy(&head), String::from_utf8_lossy(&tail));
+        (format!("{head}\n[... {} left out ...]\n{tail}", format_size((size - 2 * HALF) as usize)), true)
     }
 
     fn shown(&self) -> truncate::Truncated {
@@ -519,7 +534,12 @@ mod tests {
 
     #[test]
     fn bash_truncates_to_a_file() {
+        let r = call("bash", json!({"command": "seq 1 300000"}), Path::new("/"));
+        let v = r.value.unwrap();
+        let output = v["output"].as_str().unwrap();
+        assert!(v["truncated"] == true && output.starts_with("1\n2\n") && output.ends_with("\n300000\n") && output.len() < 1_100_000);
         let r = call("bash", json!({"command": "seq 1 100000"}), Path::new("/"));
+        assert!(r.value.unwrap()["output"].as_str().unwrap().starts_with("1\n2\n"));
         assert!(r.text.contains("[Showing lines 98001-100000 of 100000."), "{}", &r.text[r.text.len() - 200..]);
         let file = r.text.split("Full output: ").nth(1).unwrap().trim_end_matches(']');
         assert_eq!(fs::read_to_string(file).unwrap().lines().count(), 100_000);
