@@ -75,12 +75,12 @@ jobs:
           fi
       - uses: actions/download-artifact@v4
         with:
-          path: assets
+          path: release-files
           merge-multiple: true
       - env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          files=(assets/*)
+          files=(release-files/*)
           printf 'asset: %s\n' "${files[@]}"
           if [ "${#files[@]}" -ne 5 ]; then echo "::error::expected 5 files, found ${#files[@]}"; exit 1; fi
           gh release create "$GITHUB_REF_NAME" "${files[@]}" --title "CodePal Rust ${GITHUB_REF_NAME#v}" --generate-notes
