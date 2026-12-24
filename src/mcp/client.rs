@@ -305,8 +305,17 @@ fn send_line(stdin: &Mutex<Option<ChildStdin>>, message: &Value) -> Result<(), S
     pipe.write_all(format!("{message}\n").as_bytes()).and_then(|()| pipe.flush()).map_err(|_| "the server closed the connection".to_owned())
 }
 
+fn shell_script(command: &str) -> bool {
+    Path::new(command.trim()).extension().is_some_and(|e| e.eq_ignore_ascii_case("sh") || e.eq_ignore_ascii_case("bash"))
+}
+
 fn spawn(entry: &Value, cwd: &Path) -> Result<Stdio_, String> {
     let command = entry["command"].as_str().filter(|c| !c.is_empty()).ok_or("no \"command\" or \"url\"")?;
+    if cfg!(windows) && shell_script(command) {
+        return Err(format!(
+            "{command} is a Linux/macOS shell script, which Windows can't start. Use the program the script runs as the command, for example uvx or npx."
+        ));
+    }
     let args: Vec<String> =
         entry["args"].as_array().into_iter().flatten().filter_map(Value::as_str).map(expand).collect::<Result<_, _>>()?;
     let dir: PathBuf = entry["cwd"].as_str().map_or_else(|| cwd.to_owned(), |d| crate::agent::tools::resolve(cwd, d));
@@ -490,6 +499,16 @@ pub fn tool_name(server: &str, tool: &str, taken: impl Fn(&str) -> bool) -> Stri
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shell_scripts() {
+        assert!(shell_script("/home/me/blender-mcp.sh") && shell_script(r"C:\tools\Start.SH"));
+        assert!(!shell_script("uvx") && !shell_script("bash") && !shell_script(r"C:\Program Files\Git\bin\bash.exe"));
+        let started = spawn(&json!({ "command": "/nowhere/server.sh" }), Path::new("."));
+        let error = started.err().unwrap();
+        assert_eq!(error.contains("shell script"), cfg!(windows), "{error}");
+        assert_eq!(error.contains("could not start"), !cfg!(windows), "{error}");
+    }
 
     #[test]
     fn names() {
