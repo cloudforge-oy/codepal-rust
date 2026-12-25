@@ -73,6 +73,11 @@ fn edit() -> Answer {
     calls(&[("edit", json!({"path": "note.txt", "edits": [{"oldText": "two", "newText": "2"}]}))])
 }
 
+/// A question waits. Answered cards stay in the chat, so only the last entry counts.
+fn card(s: &App) -> bool {
+    s.chat.busy && matches!(s.chat.entries.last().map(|e| &e.block), Some(ui::chat::Block::Approval(_)))
+}
+
 #[test]
 fn an_edit_waits_for_yes_then_updates_the_open_file() {
     let mut w = window(vec![edit(), text("done")]);
@@ -104,7 +109,6 @@ fn no_denies_and_always_stops_asking() {
         calls(&[("edit", json!({"path": "note.txt", "edits": [{"oldText": "one", "newText": "1"}]}))]),
         text("ok"),
     ]);
-    let card = |s: &App| s.chat.busy && matches!(s.chat.entries.last().map(|e| &e.block), Some(ui::chat::Block::Approval(_)));
     w.send("First.");
     w.wait("a card", card);
     w.press("No");
@@ -356,7 +360,7 @@ fn the_line_the_agent_changed_comes_into_view() {
     // The first edit opens the file, the second finds it open.
     for line in [200, 280] {
         w.send("Change it.");
-        w.wait("the approval card", |s| s.chat.busy && s.chat.entries.iter().any(|e| matches!(e.block, ui::chat::Block::Approval(_))));
+        w.wait("a card", card);
         w.press("Yes");
         w.wait("the end", |s| !s.chat.busy);
         w.rest();
@@ -377,7 +381,7 @@ fn unsaved_edits_keep_the_view_when_the_agent_changes_the_file() {
     w.wheel(-2000.0);
     assert_eq!(w.scrolled().0, 2000.0, "right after typing");
     w.send("Change it.");
-    w.wait("the approval card", |s| s.chat.entries.iter().any(|e| matches!(e.block, ui::chat::Block::Approval(_))));
+    w.wait("a card", card);
     w.press("Yes");
     w.wait("the end", |s| !s.chat.busy);
     w.rest();
