@@ -341,6 +341,7 @@ impl App {
             Ok(()) => {
                 self.explorer.select(path);
                 tx.focus_when_shown(editor::KEY, false);
+                self.editor.reveal(tx);
             }
             Err(e) => self.chat.error(e),
         }
@@ -444,7 +445,13 @@ impl App {
     // ------------------------------------------------------------ messages
     pub fn apply(&mut self, msg: Msg, tx: &mut Tx) {
         match msg {
-            Msg::Agent(c, e) if c == self.conversation => self.agent_event(e),
+            Msg::Agent(c, e) if c == self.conversation => {
+                let wrote = matches!(&e, Event::ToolEnd { file: Some(_), .. });
+                self.agent_event(e);
+                if wrote {
+                    self.editor.reveal(tx);
+                }
+            }
             Msg::Approval { conversation, tool, input, reply } if conversation == self.conversation => {
                 self.saved.show_chat |= !self.chat.always.contains(&tool);
                 self.chat.ask(&self.root, tool, input, reply);

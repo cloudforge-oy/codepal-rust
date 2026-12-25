@@ -215,7 +215,11 @@ fn state_and_trust_survive() {
         assert_eq!(store::trusted(dir.path(), &project), Some(true));
         std::fs::write(project.join("shared/a.sh"), "two").unwrap();
         assert_eq!(store::trusted(dir.path(), &project), None, "and one behind a link");
-        std::os::unix::fs::symlink("/usr", skill.join("disk")).unwrap();
+        let disk = tempfile::tempdir().unwrap();
+        for i in 0..=10_000 {
+            std::fs::File::create(disk.path().join(i.to_string())).unwrap();
+        }
+        std::os::unix::fs::symlink(disk.path(), skill.join("disk")).unwrap();
         store::remember_trust(dir.path(), &project, true);
         assert_eq!(store::trusted(dir.path(), &project), None, "too much to check: asks every time");
     }

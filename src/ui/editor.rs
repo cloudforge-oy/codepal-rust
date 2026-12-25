@@ -1,9 +1,11 @@
 //! Tabs over workspace files, in step with the agent's changes, and diff tabs.
 
+use std::cell::Cell;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::time::SystemTime;
 
-use rune::{El, TextEdit, TextStyle, col, el, icon, row, text};
+use rune::{El, ScrollSpec, TextEdit, TextStyle, Tx, col, el, icon, row, text};
 use rune_kit::diff::{DiffState, DiffView, FileDiff};
 use rune_kit::syntax::lang_for_path;
 use rune_kit::{CodeEditor, Kit};
@@ -42,6 +44,9 @@ pub struct Tab {
     pub kind: Kind,
     /// CodePal's own mcp.json. It can hold keys, so the chat never offers it as context.
     pub private: bool,
+    /// How far down the text is scrolled, so that the tab comes back as it was left. `None` after
+    /// the caret was moved to a line: then that line is shown.
+    scroll: Rc<Cell<Option<f32>>>,
 }
 
 #[derive(Default)]
@@ -115,6 +120,7 @@ impl Tab {
     fn set_line(&mut self, line: usize) {
         if let Kind::File { edit, .. } = &mut self.kind {
             edit.set_caret(line_start(&edit.text, line));
+            self.scroll.set(None);
         }
     }
 }
@@ -144,7 +150,7 @@ impl Editor {
     fn push(&mut self, root: &Path, path: &Path, title: String, kind: Kind) -> u64 {
         self.last_id += 1;
         let private = kind_is_file(&kind) && !path.starts_with(root);
-        self.tabs.push(Tab { id: self.last_id, path: path.to_owned(), title, kind, private });
+        self.tabs.push(Tab { id: self.last_id, path: path.to_owned(), title, kind, private, scroll: Rc::default() });
         self.retitle(root);
         self.last_id
     }
@@ -165,15 +171,9 @@ impl Editor {
             None => {
                 let loaded = workspace::load(path)?;
                 let (text, crlf) = split_line_ends(loaded.content);
-                let kind = Kind::File {
-                    edit: TextEdit::new(text.clone()),
-                    saved: text,
-                    crlf,
-                    mtime: loaded.mtime,
-                    dirty: false,
-                    conflict: false,
-                    deleted: false,
-                };
+                let mut edit = TextEdit::new(text.clone());
+                edit.set_caret(0);
+                let kind = Kind::File { edit, saved: text, crlf, mtime: loaded.mtime, dirty: false, conflict: false, deleted: false };
                 self.push(root, path, String::new(), kind)
             }
         };
@@ -197,6 +197,13 @@ impl Editor {
         let name = path.file_name().unwrap_or_default().to_string_lossy();
         let id = self.push(root, path, format!("{name} ({note})"), Kind::Diff(Box::new(state)));
         self.active = Some(id);
+    }
+
+    /// Shows the line the caret was moved to, if it was, in a tab that is already on screen.
+    pub fn reveal(&self, tx: &mut Tx) {
+        if let Some(t) = self.active().filter(|t| t.scroll.get().is_none()) {
+            tx.scroll_center_unless_visible_in(page_key(t.id), "active-line");
+        }
     }
 
     /// The text of an open file, unsaved edits included.
@@ -311,6 +318,11 @@ impl Editor {
             Kind::Diff(_) => Some((String::new(), lang)),
         }
     }
+}
+
+/// The scrolling part of a file's tab.
+fn page_key(id: u64) -> String {
+    format!("file-{id}")
 }
 
 fn kind_is_file(kind: &Kind) -> bool {
@@ -475,12 +487,29 @@ pub fn view(s: &App, k: &Kit) -> El {
                     }
                 })
                 .on_input_selection(|_: &mut App, _| {}) // the context chip follows the selection
-                .reveal_caret_on_focus(true)
                 .spellcheck(false)
                 .scroll_bar(true)
+                .plain()
                 .build(&flat)
                 .key(KEY);
-            pane.child(col().key(format!("file-{}", active.id)).w_full().grow(1.0).min_h(0.0).child(code.grow(1.0).min_h(0.0)))
+            // The code editor scrolls up and down by itself only at a fixed height; here the pane does.
+            let (key, scroll) = (page_key(active.id), active.scroll.clone());
+            let left_at = scroll.get();
+            let page = col()
+                .key(key.clone())
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .scroll(ScrollSpec::default())
+                .on_scroll_offset(move |p| scroll.set(Some(p.offset[1])))
+                .on_mount_any(move |tx| {
+                    match left_at {
+                        Some(y) => tx.scroll_to_instant(key.clone(), 0.0, y),
+                        None => tx.scroll_center_unless_visible_in_instant(key.clone(), "active-line"),
+                    }
+                    tx.live_only();
+                });
+            pane.child(k.scroll_bar(page.child(code.grow(1.0).shrink_by(0.0))))
         }
         Kind::Diff(_) => {
             // The view only asks while a diff tab is active.

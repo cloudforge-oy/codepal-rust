@@ -223,3 +223,164 @@ fn without_a_browser_the_download_is_a_question() {
     w.wait("the end", |s| !s.chat.busy);
     assert!(w.rt.state.download.is_none());
 }
+
+fn long(word: &str) -> String {
+    (1..=300).map(|i| format!("{word} {i}\n")).collect()
+}
+
+impl Window {
+    /// Long enough for a scroll to come to rest.
+    fn rest(&mut self) {
+        for _ in 0..90 {
+            self.rt.frame(0.016);
+        }
+    }
+
+    /// The wheel over the middle of the editor; negative moves down the file.
+    fn wheel(&mut self, dy: f32) {
+        self.rt.wheel_xy(600.0, 400.0, 0.0, dy);
+        self.rest();
+    }
+
+    /// How far down the open file is scrolled, and how far it can be.
+    fn scrolled(&self) -> (f64, f64) {
+        let key = format!("file-{}", self.rt.state.editor.active.unwrap());
+        (self.rt.scroll_offset_f64(&key).unwrap().1, self.rt.scroll_max_f64(&key).unwrap().1)
+    }
+
+    fn open(&mut self, name: &str, line: Option<usize>) {
+        let file = codepal::platform::canonicalize(&self.dir.path().join(name)).unwrap();
+        self.rt.update(|s, tx| s.open_file(&file, line, tx));
+        self.rest();
+    }
+
+    fn line(&self) -> String {
+        self.rt.state.editor.status().unwrap().0
+    }
+}
+
+#[test]
+fn a_long_file_scrolls() {
+    let mut w = window(vec![]);
+    std::fs::write(w.dir.path().join("long.txt"), long("line")).unwrap();
+    w.open("long.txt", None);
+    let (top, end) = w.scrolled();
+    assert!(top == 0.0 && end > 1000.0, "opens at the top: {top} of {end}");
+    w.wheel(-400.0);
+    assert_eq!(w.scrolled().0, 400.0);
+    w.wheel(-99_999.0);
+    assert_eq!(w.scrolled().0, end, "to the last line");
+    w.wheel(99_999.0);
+    assert_eq!(w.scrolled().0, 0.0, "and back");
+
+    // The caret stays in view.
+    w.rt.pointer_down(600.0, 400.0);
+    w.rt.pointer_up(600.0, 400.0);
+    for _ in 0..60 {
+        w.rt.key(KeyEvent::from(Key::Down));
+        w.rt.frame(0.016);
+    }
+    w.rest();
+    assert!(w.scrolled().0 > 300.0, "{:?}", w.scrolled());
+
+    // Typing goes back to it.
+    w.wheel(-99_999.0);
+    w.rt.paste("typed");
+    w.rest();
+    assert!(w.scrolled().0 < end - 1000.0, "{:?}", w.scrolled());
+
+    w.open("long.txt", Some(250));
+    assert_eq!(w.line(), "Ln 250, Col 1");
+    let at = w.scrolled().0;
+    assert!(at > 3000.0 && at < end, "line 250 is shown: {at} of {end}");
+
+    w.open("note.txt", None);
+    assert_eq!(w.scrolled(), (0.0, 0.0), "a short file has nothing to scroll");
+}
+
+#[test]
+fn a_tab_comes_back_as_it_was_left() {
+    let mut w = window(vec![]);
+    std::fs::write(w.dir.path().join("long.txt"), long("line")).unwrap();
+    let tab = |w: &mut Window, title: &str| {
+        w.rt.click_by_role("tab", title);
+        w.rest();
+    };
+    w.open("long.txt", None);
+    w.wheel(-2000.0);
+    w.open("note.txt", None);
+    tab(&mut w, "long.txt");
+    assert_eq!(w.scrolled().0, 2000.0, "where it was scrolled to, not where the caret is");
+    assert_eq!(w.line(), "Ln 1, Col 1");
+
+    // The agent changes the file behind the other tab.
+    tab(&mut w, "note.txt");
+    let path = codepal::platform::canonicalize(&w.dir.path().join("long.txt")).unwrap();
+    let after = long("line").replace("line 280\n", "new\n");
+    std::fs::write(&path, &after).unwrap();
+    w.rt.update(|s, _| {
+        let change = codepal::agent::FileChange { path: path.clone(), before: None, after: Some(after.clone()), line: Some(280) };
+        s.editor.agent_changed(&s.root.clone(), &change);
+    });
+    tab(&mut w, "long.txt");
+    assert_eq!(w.line(), "Ln 280, Col 1");
+    assert!(w.scrolled().0 > 4000.0, "the changed line is shown: {:?}", w.scrolled());
+
+    // Closing a tab shows the next one where it was.
+    w.wheel(1000.0);
+    let at = w.scrolled().0;
+    tab(&mut w, "note.txt");
+    w.press("Close note.txt");
+    w.rest();
+    assert_eq!(w.scrolled().0, at);
+}
+
+#[test]
+fn a_long_diff_scrolls() {
+    let mut w = window(vec![]);
+    w.rt.update(|s, _| {
+        let root = s.root.clone();
+        s.editor.open_diff(&root, &root.join("long.txt"), &long("line"), &long("other"), "proposed");
+    });
+    w.rest();
+    w.wheel(-400.0);
+    assert_eq!(w.rt.scroll_offset_f64("code").unwrap().1, 400.0);
+}
+
+#[test]
+fn the_line_the_agent_changed_comes_into_view() {
+    let edit = |n: u32| calls(&[("edit", json!({"path": "long.txt", "edits": [{"oldText": format!("line {n}\n"), "newText": "new\n"}]}))]);
+    let mut w = window(vec![edit(200), text("done"), edit(280), text("done")]);
+    std::fs::write(w.dir.path().join("long.txt"), long("line")).unwrap();
+    let mut before = 0.0;
+    // The first edit opens the file, the second finds it open.
+    for line in [200, 280] {
+        w.send("Change it.");
+        w.wait("the approval card", |s| s.chat.busy && s.chat.entries.iter().any(|e| matches!(e.block, ui::chat::Block::Approval(_))));
+        w.press("Yes");
+        w.wait("the end", |s| !s.chat.busy);
+        w.rest();
+        assert_eq!(w.line(), format!("Ln {line}, Col 1"));
+        assert!(w.scrolled().0 > before + 500.0, "line {line} is shown: {:?}", w.scrolled());
+        before = w.scrolled().0;
+    }
+}
+
+#[test]
+fn unsaved_edits_keep_the_view_when_the_agent_changes_the_file() {
+    let edit = calls(&[("edit", json!({"path": "long.txt", "edits": [{"oldText": "line 280\n", "newText": "new\n"}]}))]);
+    let mut w = window(vec![edit, text("done")]);
+    std::fs::write(w.dir.path().join("long.txt"), long("line")).unwrap();
+    w.open("long.txt", None);
+    w.rt.paste("mine ");
+    w.rt.frame(0.016);
+    w.wheel(-2000.0);
+    assert_eq!(w.scrolled().0, 2000.0, "right after typing");
+    w.send("Change it.");
+    w.wait("the approval card", |s| s.chat.entries.iter().any(|e| matches!(e.block, ui::chat::Block::Approval(_))));
+    w.press("Yes");
+    w.wait("the end", |s| !s.chat.busy);
+    w.rest();
+    assert!(w.shows("Keep mine"), "both changed the file");
+    assert_eq!((w.scrolled().0, w.line().as_str()), (2000.0, "Ln 1, Col 6"));
+}
