@@ -82,6 +82,21 @@ instead of having every tool described to it. The scripts run in a sandbox that 
 tools, and each call asks like any other. `"exposure": "direct"` on a server in `mcp.json` turns that
 off for it; `"hidden"` hides it, and `toolExposure` sets it per tool.
 
+## Privacy
+
+CodePal has no telemetry. It sends:
+
+- to cloudcode.one, your prompts and the files, command output and images that the agent reads or you
+  attach, so that the AI models can answer. Signing in, the list of models and your balance come from there
+  too. What cloudcode.one does with them is in its [privacy policy](https://cloudcode.one/privacy);
+- to the MCP servers you add and the web pages you let the agent open, what the agent sends them;
+- to Google and GitHub, which host Chrome for Testing, a download request, only if you accept the offer to
+  download it.
+
+Your settings stay on your computer, and a key from the portal in the system's own store of passwords.
+Conversations are not saved; long command output is kept in your temp folder. Questions:
+hello@cloudcode.one.
+
 ## Differences from the Electron version
 
 - No pi, so no pi extensions. The agent loop, retries, compaction, skills and codemode are written
@@ -117,6 +132,10 @@ CLOUDCODE_TOKEN=sk-... cargo run --example smoke   # a real conversation; uses c
 `scripts/mac.sh` the disk image, each on its own system and into `dist/`. The *Build and release*
 workflow runs all three. A `v*` tag also makes a release, with the notes in
 `.github/release-notes/<tag>.md`.
+
+For the Microsoft Store, run the *Store package* workflow by hand after a release. It packs that release's
+Windows program with `packaging/store`, installs and starts it, and takes the listing's screenshots. Upload
+the `.msix` in Partner Center, with the text in `packaging/store/listing.md`; the Store signs it.
 
 ## Licence and credits
 
