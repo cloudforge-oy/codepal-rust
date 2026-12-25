@@ -20,6 +20,8 @@ jobs:
     env:
       SDK: C:\Program Files (x86)\Windows Kits\10
     steps:
+      # With Windows line ends the demo finds no change to show in its diff.
+      - run: git config --global core.autocrlf false
       - uses: actions/checkout@v4
       - name: Take the program from the release
         shell: bash
