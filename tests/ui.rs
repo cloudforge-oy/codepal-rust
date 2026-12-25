@@ -31,7 +31,7 @@ fn window(answers: Vec<Answer>) -> Window {
 
 impl Window {
     fn wait(&mut self, what: &str, f: impl Fn(&App) -> bool) {
-        let until = Instant::now() + Duration::from_secs(15);
+        let until = Instant::now() + SLOW;
         loop {
             self.rt.update(|s, tx| {
                 ui::poll(s, 0.0, tx);
@@ -130,7 +130,7 @@ fn no_denies_and_always_stops_asking() {
 fn a_new_conversation_cancels_the_waiting_question() {
     let mut w = window(vec![edit(), text("ok")]);
     w.send("Change it.");
-    w.wait("a card", |s| s.chat.entries.len() > 1);
+    w.wait("a card", card);
     w.press("New conversation");
     std::thread::sleep(Duration::from_millis(300));
     w.wait("an empty chat", |s| s.chat.entries.is_empty() && !s.chat.busy);
@@ -220,7 +220,7 @@ fn without_a_browser_the_download_is_a_question() {
     options.programs = Some(vec![]);
     w.rt.state.browser = Some(options);
     w.send("Open it.");
-    w.wait("a card", |s| s.chat.entries.len() > 1);
+    w.wait("a card", card);
     w.press("Yes");
     w.wait("the question", |s| s.download.is_some());
     w.press("Not now");

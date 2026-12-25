@@ -24,6 +24,10 @@ pub enum Answer {
 /// Header lines and the JSON body.
 pub type Request = (Vec<String>, Value);
 
+/// How long to wait for something that should happen. Chrome's first start alone has taken 14 s on
+/// a slow machine.
+pub const SLOW: Duration = Duration::from_secs(60);
+
 pub struct MockGateway {
     pub base: String,
     pub requests: Arc<Mutex<Vec<Request>>>,
@@ -198,7 +202,7 @@ impl Host for Recorder {
 impl Recorder {
     /// Waits until `f` holds for the events so far.
     pub fn wait(&self, what: &str, f: impl Fn(&[Event]) -> bool) {
-        let until = Instant::now() + Duration::from_secs(15);
+        let until = Instant::now() + SLOW;
         let mut events = self.events.lock().unwrap();
         while !f(&events) {
             assert!(Instant::now() < until, "timed out waiting for {what}: {events:#?}");
