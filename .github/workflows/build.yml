@@ -37,15 +37,21 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: ${{ matrix.os }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', '.cargo/config.toml', 'rust-toolchain.toml') }}
+          key: ${{ matrix.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', '.cargo/config.toml', 'rust-toolchain.toml') }}
+          # After a change of version or crates, the newest cache there is. The second form finds
+          # those from before the processor was in the name.
+          restore-keys: |
+            ${{ matrix.os }}-${{ runner.arch }}-
+            ${{ matrix.os }}-
       # The browser tests use the Chrome that the runners have.
       - run: cargo test --locked --no-fail-fast
       - if: runner.os == 'Windows'
         run: choco install nsis --no-progress -y
       - run: scripts/${{ matrix.script }}
-      # Also after a failure: compiling everything takes half an hour on Windows.
+      # Also after a failure: compiling everything takes half an hour on Windows. Only on main: no
+      # other run can use a tag's cache, and it would push main's out.
       - uses: actions/cache/save@v4
-        if: always() && steps.cache.outputs.cache-hit != 'true'
+        if: always() && github.ref == 'refs/heads/main' && steps.cache.outputs.cache-hit != 'true'
         with:
           path: |
             ~/.cargo/registry
@@ -83,4 +89,6 @@ jobs:
           files=(release-files/*)
           printf 'asset: %s\n' "${files[@]}"
           if [ "${#files[@]}" -ne 5 ]; then echo "::error::expected 5 files, found ${#files[@]}"; exit 1; fi
-          gh release create "$GITHUB_REF_NAME" "${files[@]}" --title "CodePal Rust ${GITHUB_REF_NAME#v}" --generate-notes
+          notes=".github/release-notes/$GITHUB_REF_NAME.md"
+          if [ -f "$notes" ]; then set -- --notes-file "$notes"; else set -- --generate-notes; fi
+          gh release create "$GITHUB_REF_NAME" "${files[@]}" --title "CodePal Rust ${GITHUB_REF_NAME#v}" "$@"

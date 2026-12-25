@@ -175,7 +175,7 @@ fn the_whole_tour() {
     p.act("click", "\"Far down\"", &[], "button \"Reached\"");
     p.act("click", "Plain div", &[], "div clicked");
     p.act("click", "\"Load\"", &[], "loaded");
-    p.act("fill", "\"Your name\"", &["Tatu"], "typed:Tatu");
+    p.act("fill", "\"Your name\"", &["Ada"], "typed:Ada");
     p.act("fill", "\"Your name\"", &["-5"], "typed:-5");
     p.ok("type", &["ä9"]);
     p.shows("typed:-5ä9");
@@ -317,7 +317,7 @@ fn a_recording_becomes_a_playwright_test() {
     p.browser.record_start(&p.cancel, &ui).unwrap();
     p.ok("goto", &[&p.url]);
     p.ok("click", &[&p.find("\"Press me\"")]);
-    p.ok("fill", &[&p.find("\"Your name\""), "Tatu"]);
+    p.ok("fill", &[&p.find("\"Your name\""), "Ada"]);
     p.ok("press", &["Enter"]);
     p.ok("fill", &[&p.find("\"Password\""), "hunter2"]);
     p.ok("check", &[&p.find("\"Agree\"")]);
@@ -330,7 +330,7 @@ fn a_recording_becomes_a_playwright_test() {
     let expected = format!(
         "await page.goto('{}');
 await page.getByRole('button', {{ name: 'Press me' }}).click();
-await page.getByRole('textbox', {{ name: 'Your name' }}).fill('Tatu');
+await page.getByRole('textbox', {{ name: 'Your name' }}).fill('Ada');
 await page.getByRole('textbox', {{ name: 'Your name' }}).press('Enter');
 await page.getByLabel('Password').fill(process.env.TEST_PASSWORD ?? '');
 await page.getByRole('checkbox', {{ name: 'Agree' }}).check();

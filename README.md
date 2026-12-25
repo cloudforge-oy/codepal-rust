@@ -9,12 +9,25 @@ Developed on Linux. The Windows and macOS builds come from GitHub Actions.
 
 ## Install
 
-`scripts/deb.sh` builds a package for Debian and Ubuntu, `scripts/windows.sh` an installer and a zip,
-`scripts/mac.sh` a disk image, each on its own system and into `dist/`. The *Build and release*
-workflow runs all three; a `v*` tag also makes a release. Nothing is signed, so Windows and macOS warn
-at the first start; on macOS allow it in System Settings, Privacy & Security. On Windows the agent's `bash` needs [Git for Windows](https://git-scm.com).
+Download the file for your system from the
+[latest release](https://github.com/cloudforge-oy/codepal-rust/releases/latest):
 
-The package is called `codepal-rust` and can be installed beside the Electron version.
+| System | File |
+| --- | --- |
+| Windows | `CodePal-Rust-Setup-<version>.exe`, or `CodePal-Rust-<version>-win.zip` to run it without installing |
+| Mac | `CodePal-Rust-<version>-arm64.dmg` for Apple Silicon, `-x86_64.dmg` for Intel |
+| Ubuntu, Debian | `codepal-rust_<version>_amd64.deb`, then `sudo apt install ./codepal-rust_*_amd64.deb` |
+
+Nothing is signed, so Windows and macOS warn at the first start:
+
+- **Windows:** choose *More info*, then *Run anyway*. Smart App Control, where it is on, blocks the app.
+  The agent's `bash` also needs [Git for Windows](https://git-scm.com).
+- **macOS:** allow it in System Settings, Privacy & Security, *Open Anyway*.
+
+CodePal in Rust can be installed beside the Electron version. It needs a key from
+[cloudcode.one](https://cloudcode.one), which the first start asks for: approve CodePal in the portal, or
+paste a token. A key from the portal is kept in the system's own store of passwords; a pasted one lasts
+until CodePal closes.
 
 ## Run from source
 
@@ -25,9 +38,6 @@ cargo run --release -- ~/src/my-project  # a specific folder
 
 Rust 1.99 or newer (see `rust-toolchain.toml`). Rune is a pre-release, pinned to one commit in
 `Cargo.toml`: bump both Rune crates together.
-
-The first start asks for a key: approve CodePal in the portal, or paste a token. A key from the
-portal is kept in the desktop's keyring; a pasted one lasts until CodePal closes.
 
 | Variable | Meaning |
 | --- | --- |
@@ -101,8 +111,15 @@ CLOUDCODE_TOKEN=sk-... cargo run --example smoke   # a real conversation; uses c
 - `tests` — each part against a scripted gateway, the browser tool against the installed Chrome, and
   the whole window driven headless
 
-## Credits
+### Packages and releases
 
-MIT, see `LICENSE`. The agent's tools, prompt and compaction follow
+`scripts/deb.sh` builds the package for Debian and Ubuntu, `scripts/windows.sh` the installer and the zip,
+`scripts/mac.sh` the disk image, each on its own system and into `dist/`. The *Build and release*
+workflow runs all three. A `v*` tag also makes a release, with the notes in
+`.github/release-notes/<tag>.md`.
+
+## Licence and credits
+
+[MIT](LICENSE), © CloudForge Oy. The agent's tools, prompt and compaction follow
 [pi](https://github.com/earendil-works/pi). Icons are [Lucide](https://lucide.dev), the font is
 Instrument Sans. Their licences are in `THIRD_PARTY.md`.

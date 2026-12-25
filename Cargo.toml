@@ -1,10 +1,11 @@
 [package]
 name = "codepal"
-version = "0.3.0"
+version = "0.3.1"
 edition = "2024"
 rust-version = "1.99"
 description = "Coding agent desktop app in Rust, on the Rune UI framework, talking to the cloudcode.one gateway."
 license = "MIT"
+repository = "https://github.com/cloudforge-oy/codepal-rust"
 publish = false
 
 [workspace]
